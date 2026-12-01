@@ -1,0 +1,25 @@
+# Marking notes per short-answer question (2 marks each).
+# Authored for this project from answerkey.txt + common grading practice; they are merged
+# into each question's rubric chunk in ChromaDB. Edit freely: re-run scripts/ingest.py --reset.
+default: >-
+  2 marks: the core idea of the answer key is stated correctly and clearly (any wording).
+  1 mark: partially correct, vague, or missing a required element.
+  0 marks: incorrect, irrelevant, or blank. Use 0.5 steps only when clearly justified.
+  Ignore spelling and grammar mistakes unless they change the meaning.
+
+notes:
+  21: "Must mention training on LABELED data (input-output pairs). 1 mark if only 'learns from data/examples' without labels."
+  22: "Must identify OVERFITTING (1 mark) and explain poor generalisation / memorising training data (1 mark). 0 if it blames lack of accuracy only."
+  23: "Must relate a dependent variable to one or more independent variables (1 mark) and estimation/prediction of a continuous value (1 mark)."
+  24: "Two challenges, 1 mark each (e.g. data quality/missing values, insufficient data, overfitting/underfitting, time/compute cost). Each needs a short explanation."
+  25: "Two real-world APPLICATION DOMAINS, 1 mark each (e.g. healthcare, finance/fraud, e-commerce recommendation, transportation). Naming algorithms (e.g. linear regression) is NOT an application: 0 for those."
+  26: "1 mark for structured (rows/columns, e.g. SQL, CSV/Excel) and 1 mark for semi-structured (tags/markers, no fixed grid, e.g. JSON, XML, HTML)."
+  27: "1 mark for a detection method (Z-score, IQR, box plot, scatter plot) and 1 mark for a handling method (trimming/removal, capping, imputation, transformation)."
+  28: "Cleaning AND transforming raw data into a form suitable for modelling. 1 mark if only one aspect (e.g. only removing missing values)."
+  29: "K-NN uses distances; features with larger scales dominate the distance unless normalised. 1 mark if only 'to scale the data' without the distance reason."
+  30: "1 mark for binning/intervals idea and 1 mark for a valid example (e.g. ages -> child/adult/senior, 1-10, 11-20)."
+  31: "K = the (predefined) number of clusters. Full marks for that statement."
+  32: "Three valid hyperparameters (e.g. K in K-NN, learning rate, number of trees, max depth, batch size, epochs, C/gamma in SVM). 2 marks for 3 correct, 1 mark for 1-2 correct."
+  33: "Iterative optimisation algorithm that minimises a cost/loss function by moving in the direction of steepest descent (negative gradient). 1 mark if only 'optimisation algorithm'."
+  34: "Compares the classifiers by MARGIN width and whether points fall inside the margin ('gutter'); the best classifier has the widest margin with no points inside it. 1 mark if comparison is partial."
+  35: "RBF kernel implicitly maps data to a higher-dimensional space (via similarity based on distance) so a non-linear boundary can be found. 1 mark for vague 'uses distance' without the mapping idea."
