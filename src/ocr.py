@@ -13,6 +13,7 @@ remaining answers are spread over the lines in between, proportional to answer l
 from __future__ import annotations
 
 import logging
+import math
 import re
 from difflib import SequenceMatcher
 from typing import Protocol
@@ -50,6 +51,11 @@ class CvLineDetector:
         vert = cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, h // 10)))
         horiz = cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (w // 5, 1)))
         ink = ink & (1 - vert) & (1 - horiz)
+        # Also erase long straight strokes at small angles (slanted rules / header lines).
+        long_lines = cv2.HoughLinesP(ink * 255, 1, np.pi / 360, threshold=w // 6, minLineLength=w // 3, maxLineGap=8)
+        for x1, y1, x2, y2 in (long_lines[:, 0] if long_lines is not None else []):
+            if abs(y2 - y1) < 0.15 * abs(x2 - x1) + 1:
+                cv2.line(ink, (int(x1), int(y1)), (int(x2), int(y2)), 0, thickness=7)
         ink = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))  # drop specks
 
         profile = ink.sum(axis=1)
@@ -57,7 +63,7 @@ class CvLineDetector:
         bands: list[list[int]] = []
         for y, on in enumerate(rows):
             if on:
-                if bands and y - bands[-1][1] <= max(6, h // 300):
+                if bands and y - bands[-1][1] <= 3:  # only bridge tiny gaps
                     bands[-1][1] = y
                 else:
                     bands.append([y, y])
@@ -172,6 +178,15 @@ def locate_answers(lines: list[OcrLine], answers: list[tuple[int | None, str]],
                 best_j, best_s = j, s
         if best_j is not None:
             starts[i], last = best_j, best_j
+
+    # 1b) No text anchors (OpenCV boxes): answers usually start at the left edge with the
+    #     question number while continuation lines are indented. Use that if counts agree.
+    if all(s is None for s in starts):
+        page_w = max(ln.box.x1 for ln in lines)
+        left = float(np.percentile([ln.box.x0 for ln in lines], 10))
+        flush = [j for j, ln in enumerate(lines) if ln.box.x0 <= left + 0.03 * page_w]
+        if len(flush) == len(answers):
+            starts = list(flush)
     if starts[0] is None:
         starts[0] = 0
 
@@ -187,11 +202,14 @@ def locate_answers(lines: list[OcrLine], answers: list[tuple[int | None, str]],
             k += 1
         lo, hi = starts[i], (starts[k] if k < len(answers) else n)
         span = max(hi - lo, k - i)
-        total = sum(weights[i:k])
+        est = [math.ceil(w) for w in weights[i:k]]  # estimated lines per answer
+        # Enough lines: give each answer its estimate in order (leftovers go to the last one).
+        # Too few lines: shrink proportionally.
+        scale = 1.0 if sum(est) <= span else span / sum(est)
         acc = 0.0
         for m in range(i + 1, k):
-            acc += weights[m - 1]
-            starts[m] = min(n - 1, lo + int(round(span * acc / total)))
+            acc += est[m - 1 - i] * scale
+            starts[m] = min(n - 1, lo + int(round(acc)))
         i = k
 
     # 3) Region = union of lines from this start up to the next answer's start.
