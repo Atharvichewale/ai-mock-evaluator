@@ -1,0 +1,207 @@
+"""Text-line detection and answer-region matching.
+
+Backends (all return `OcrLine`s in page pixel coordinates):
+- `paddle`: PaddleOCR (PP-OCRv5) line boxes + recognised text.
+- `cv`:     OpenCV projection-profile line segmentation (boxes only, no text). Used in MOCK
+            mode and as an automatic fallback if PaddleOCR is unavailable.
+
+`locate_answers` then maps each transcribed question to a region on the page: lines whose
+text starts with the question number (or resembles the answer) become anchors, and the
+remaining answers are spread over the lines in between, proportional to answer length.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from difflib import SequenceMatcher
+from typing import Protocol
+
+import cv2
+import numpy as np
+from PIL import Image
+
+from src.config import Settings
+from src.preprocess import INK_THRESHOLD
+from src.schemas import BBox, OcrLine
+
+log = logging.getLogger(__name__)
+
+NUMBER_RE = re.compile(r"^\s*[(\[]?\s*(\d{1,2})\s*[.,)\]:;/|\-]")
+CHARS_PER_LINE = 50  # rough handwritten characters per line, used to weight unanchored answers
+
+
+class LineDetector(Protocol):
+    name: str
+
+    def detect(self, image: Image.Image) -> list[OcrLine]: ...
+
+
+class CvLineDetector:
+    """Find handwritten text lines with a horizontal ink projection profile."""
+
+    name = "cv"
+
+    def detect(self, image: Image.Image) -> list[OcrLine]:
+        gray = np.array(image.convert("L"))
+        h, w = gray.shape
+        ink = (gray < INK_THRESHOLD).astype(np.uint8)
+        # Remove ruled lines / margins (long straight strokes) so they don't merge text rows.
+        vert = cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, h // 10)))
+        horiz = cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (w // 5, 1)))
+        ink = ink & (1 - vert) & (1 - horiz)
+        ink = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))  # drop specks
+
+        profile = ink.sum(axis=1)
+        rows = profile > max(4, int(0.003 * w))
+        bands: list[list[int]] = []
+        for y, on in enumerate(rows):
+            if on:
+                if bands and y - bands[-1][1] <= max(6, h // 300):
+                    bands[-1][1] = y
+                else:
+                    bands.append([y, y])
+        bands = [b for b in bands if b[1] - b[0] >= max(8, h // 200)]
+        if not bands:
+            return []
+
+        # Split bands that are much taller than a typical line (touching descenders).
+        median_h = float(np.median([b[1] - b[0] for b in bands]))
+        bands = [b for b in bands if b[1] - b[0] >= 0.5 * median_h]  # drop ruled lines / specks
+        split: list[tuple[int, int]] = []
+        for y0, y1 in bands:
+            n = max(1, round((y1 - y0) / (median_h * 1.15))) if (y1 - y0) > 1.8 * median_h else 1
+            step = (y1 - y0) / n
+            split += [(int(y0 + i * step), int(y0 + (i + 1) * step)) for i in range(n)]
+
+        lines: list[OcrLine] = []
+        for y0, y1 in split:
+            cols = np.where(ink[y0 : y1 + 1].sum(axis=0) > 0)[0]
+            if cols.size == 0:
+                continue
+            lines.append(OcrLine(text="", box=BBox(x0=int(cols[0]), y0=y0, x1=int(cols[-1]), y1=y1)))
+        return lines
+
+
+class PaddleLineDetector:
+    """PaddleOCR 3.x text detection + recognition (CPU build)."""
+
+    name = "paddle"
+
+    def __init__(self, lang: str = "en") -> None:
+        try:
+            from paddleocr import PaddleOCR
+        except ImportError as exc:
+            raise ImportError("paddleocr is not installed (pip install -r requirements.txt)") from exc
+        self.ocr = PaddleOCR(
+            lang=lang,
+            use_doc_orientation_classify=False,
+            use_doc_unwarping=False,
+            use_textline_orientation=False,
+        )
+        log.info("Loaded PaddleOCR (lang=%s)", lang)
+
+    def detect(self, image: Image.Image) -> list[OcrLine]:
+        results = self.ocr.predict(np.array(image.convert("RGB")))
+        lines: list[OcrLine] = []
+        for res in results or []:
+            data = res if "rec_texts" in res else res.json.get("res", {})
+            for text, score, poly in zip(data.get("rec_texts", []), data.get("rec_scores", []),
+                                         data.get("rec_polys", [])):
+                pts = np.asarray(poly).reshape(-1, 2)
+                lines.append(OcrLine(
+                    text=str(text),
+                    confidence=float(score),
+                    box=BBox(x0=int(pts[:, 0].min()), y0=int(pts[:, 1].min()),
+                             x1=int(pts[:, 0].max()), y1=int(pts[:, 1].max())),
+                ))
+        return sorted(lines, key=lambda ln: (ln.box.y0, ln.box.x0))
+
+
+def get_line_detector(settings: Settings) -> LineDetector | None:
+    """Pick the line detector from config; MOCK mode uses OpenCV, paddle falls back to OpenCV."""
+    if settings.mock_models:
+        return CvLineDetector()
+    if settings.ocr.backend == "none":
+        return None
+    try:
+        return PaddleLineDetector(settings.ocr.lang)
+    except Exception as exc:  # noqa: BLE001 - any import/runtime failure -> degrade gracefully
+        log.warning("PaddleOCR unavailable (%s) - falling back to OpenCV line segmentation", exc)
+        return CvLineDetector()
+
+
+# ------------------------------------------------------------------ matching
+def _norm(text: str) -> str:
+    return re.sub(r"[^a-z0-9 ]", "", text.lower()).strip()
+
+
+def _anchor_score(line: OcrLine, qno: int | None, answer: str) -> float:
+    """How likely this OCR line is the first line of the given answer (0..1)."""
+    if not line.text:
+        return 0.0
+    if qno is not None and (m := NUMBER_RE.match(line.text)) and int(m.group(1)) == qno:
+        return 1.0
+    a, b = _norm(line.text), _norm(answer)[: len(_norm(line.text)) + 10]
+    if len(a) < 6 or not b:
+        return 0.0
+    return 0.8 * SequenceMatcher(None, a, b).ratio()
+
+
+def locate_answers(lines: list[OcrLine], answers: list[tuple[int | None, str]],
+                   min_score: float = 0.45) -> list[BBox | None]:
+    """Assign a page region to each answer (answers given in reading order).
+
+    Returns one box per answer (None if the page has no detected lines).
+    """
+    if not answers:
+        return []
+    lines = sorted(lines, key=lambda ln: ln.box.y0)
+    n = len(lines)
+    if n == 0:
+        return [None] * len(answers)
+
+    # 1) Monotonic anchors: best-scoring line after the previous anchor.
+    starts: list[int | None] = [None] * len(answers)
+    last = -1
+    for i, (qno, text) in enumerate(answers):
+        best_j, best_s = None, min_score
+        for j in range(last + 1, n):
+            s = _anchor_score(lines[j], qno, text)
+            if s > best_s:
+                best_j, best_s = j, s
+        if best_j is not None:
+            starts[i], last = best_j, best_j
+    if starts[0] is None:
+        starts[0] = 0
+
+    # 2) Spread unanchored answers between anchors, proportional to their length.
+    weights = [max(1.0, len(t) / CHARS_PER_LINE) for _, t in answers]
+    i = 0
+    while i < len(answers):
+        if starts[i] is None:
+            i += 1
+            continue
+        k = i + 1
+        while k < len(answers) and starts[k] is None:
+            k += 1
+        lo, hi = starts[i], (starts[k] if k < len(answers) else n)
+        span = max(hi - lo, k - i)
+        total = sum(weights[i:k])
+        acc = 0.0
+        for m in range(i + 1, k):
+            acc += weights[m - 1]
+            starts[m] = min(n - 1, lo + int(round(span * acc / total)))
+        i = k
+
+    # 3) Region = union of lines from this start up to the next answer's start.
+    boxes: list[BBox | None] = []
+    for i, s in enumerate(starts):
+        e = starts[i + 1] if i + 1 < len(starts) else n
+        e = max(e, s + 1)  # type: ignore[operator]
+        group = lines[s:e]  # type: ignore[misc]
+        boxes.append(BBox(
+            x0=min(ln.box.x0 for ln in group), y0=min(ln.box.y0 for ln in group),
+            x1=max(ln.box.x1 for ln in group), y1=max(ln.box.y1 for ln in group),
+        ))
+    return boxes

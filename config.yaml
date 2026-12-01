@@ -20,13 +20,13 @@ dataset:
   short_marks: 2.0
 
 pdf:
-  dpi: 200                    # render DPI for scanned PDFs
+  max_side: 2339              # render pages so the long side is this many px (A4 @ 200 dpi)
 
 preprocess:
   deskew: true
   denoise: true
   contrast: true              # CLAHE
-  blank_page_ink_ratio: 0.004 # pages with less dark ink than this are skipped
+  blank_page_ink_ratio: 0.0015 # pages with less dark ink than this are skipped
 
 rag:
   collection: answer_keys

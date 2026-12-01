@@ -38,14 +38,14 @@ class DatasetConfig(BaseModel):
 
 
 class PdfConfig(BaseModel):
-    dpi: int = 200
+    max_side: int = 2339
 
 
 class PreprocessConfig(BaseModel):
     deskew: bool = True
     denoise: bool = True
     contrast: bool = True
-    blank_page_ink_ratio: float = 0.004
+    blank_page_ink_ratio: float = 0.0015
 
 
 class RagConfig(BaseModel):

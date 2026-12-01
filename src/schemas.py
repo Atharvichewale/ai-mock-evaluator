@@ -70,11 +70,15 @@ class OcrLine(BaseModel):
 
 
 class TranscribedAnswer(BaseModel):
-    """One answer as read by the VLM from a page."""
+    """One answer as read by the VLM from a page.
+
+    `question_no` is None for text at the top of a page that continues the previous
+    page's last answer (no number written).
+    """
 
     model_config = ConfigDict(extra="ignore")
 
-    question_no: int = Field(ge=1)
+    question_no: int | None = Field(default=None, ge=1)
     answer: str = ""
 
     @field_validator("answer", mode="before")

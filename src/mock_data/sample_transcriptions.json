@@ -1,0 +1,59 @@
+{
+  "_note": "Hand transcriptions of the two committed sample sheets, used by the MOCK VLM so the demo looks realistic. Keys: sheet name -> page index -> answers.",
+  "Student_1": {
+    "0": [
+      {"question_no": 1, "answer": "D"}, {"question_no": 2, "answer": "C"}, {"question_no": 3, "answer": "B"},
+      {"question_no": 4, "answer": "A"}, {"question_no": 5, "answer": "B"}, {"question_no": 6, "answer": "B"},
+      {"question_no": 7, "answer": "B"}, {"question_no": 8, "answer": "D"}, {"question_no": 9, "answer": "D"},
+      {"question_no": 10, "answer": "D"}, {"question_no": 11, "answer": "B"}, {"question_no": 12, "answer": "C"},
+      {"question_no": 13, "answer": "B"}, {"question_no": 14, "answer": "C"}, {"question_no": 15, "answer": "B"},
+      {"question_no": 16, "answer": "C"}, {"question_no": 17, "answer": "B"}, {"question_no": 18, "answer": "C"},
+      {"question_no": 19, "answer": "B"}, {"question_no": 20, "answer": "C"},
+      {"question_no": 21, "answer": "Supervised learning is a machine learning algorith which we give labeled data as input and expect output as prediction we want."}
+    ],
+    "1": [
+      {"question_no": 26, "answer": "Distinguish between structured and semi-structured data. - structured data are the well organized data such as csv file, excel file. - semi-structural data are the data which are half organized such as Json, html file."},
+      {"question_no": 28, "answer": "Data pre-processing is the process for removing incomplete, incorrect and inaccurate data and replacing missing values."},
+      {"question_no": 25, "answer": "list out any 2 major applications of data science: - Financial sector - Transportation sector."},
+      {"question_no": 34, "answer": "comment on the performance of the classifiers. P1: Good classification. The distance between gutters is large and no data between gutters. P2: Bad classification. There are data between gutters. P3: Bad classification. The distance between gutters is small."},
+      {"question_no": 27, "answer": "We find out on outlier in the data by using outlier detection technique such as Z-score and IQR."},
+      {"question_no": 30, "answer": "Continuous attributes are discretized by converting to interval form. Example: 1, 5, 9, 10, 11, 12, 19, 20 -> 1-10, 11-20."}
+    ],
+    "2": [
+      {"question_no": 22, "answer": "Comment on Model M1: This model doesn't have high accuracy, so it needs better training dataset or more than one training dataset."},
+      {"question_no": 24, "answer": "Elucidate any 2 challenges of Machine learning: - Hard to find dataset to work on. (Dataset are expensive and confidentail.) - Required large data to train in order to get accuracy."},
+      {"question_no": 31, "answer": "k in k-means algorithm is the pre-defined cluster."},
+      {"question_no": 29, "answer": "Data normalization is required in K-NN because after data is normalized it is easy to give K point, so it will not over fitting or under fitting."},
+      {"question_no": 23, "answer": "Regression analysis is the method uses to analysis the output of regression."},
+      {"question_no": 32, "answer": ""},
+      {"question_no": 33, "answer": "gradient descent is."},
+      {"question_no": 35, "answer": "Radial Basis function kernel works by using margin vector to calculate distance margin point and hyperplane."}
+    ],
+    "3": []
+  },
+  "Student_2": {
+    "0": [
+      {"question_no": 1, "answer": "A"}, {"question_no": 2, "answer": "A"}, {"question_no": 3, "answer": "A"},
+      {"question_no": 4, "answer": "A"}, {"question_no": 5, "answer": "B"}, {"question_no": 6, "answer": "C"},
+      {"question_no": 7, "answer": "A"}, {"question_no": 8, "answer": "C"}, {"question_no": 9, "answer": "C"},
+      {"question_no": 10, "answer": "B"}, {"question_no": 11, "answer": "B"}, {"question_no": 12, "answer": "C"},
+      {"question_no": 13, "answer": "B"}, {"question_no": 14, "answer": "C"}, {"question_no": 15, "answer": "A"},
+      {"question_no": 16, "answer": "C"}, {"question_no": 17, "answer": "A"}, {"question_no": 18, "answer": "C"},
+      {"question_no": 19, "answer": "B"}, {"question_no": 20, "answer": "C"}
+    ],
+    "1": [
+      {"question_no": 21, "answer": "Supervised learning is to make the machine to do what we target it to do. For Example: triangle, square - we have a label for every sign so the machine will learn by knowing it label."},
+      {"question_no": 23, "answer": "Regression analysis is for prediction and forcasting. there are 2 value in it which is independence and dependence value or we can call it as input and output."},
+      {"question_no": 29, "answer": "data normalizaton is required KNN because: 1. to get the categories output (0,1) from KNN. 2. and it will understand and can make the data to scale."},
+      {"question_no": 28, "answer": "Data pre processing is the way to clean and make or prepare Data before using and it have many step - Data cleansing - Data transform - Data"},
+      {"question_no": 33, "answer": "gradient descent is an optimization algorithm which commonly uses to train machine learning and Neural Network."}
+    ],
+    "2": [
+      {"question_no": 24, "answer": "the two challenge in Machine learning are: - It hard to make the machine to learn what we want it to learn - take too much time"},
+      {"question_no": 22, "answer": "Model M1 have 99% of Accuracy which is give an highest linear regression that to predict and for the other 30% it really not good for the testing data set."},
+      {"question_no": 25, "answer": "Two major application of data science - Linear regression - Logistic regression"},
+      {"question_no": 35, "answer": "Radial Basis function kernel work by finding the right thing to support and making the good classification and also the distance."}
+    ],
+    "3": []
+  }
+}
