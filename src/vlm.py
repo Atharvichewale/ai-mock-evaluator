@@ -160,7 +160,8 @@ def mock_grade(meta: dict[str, Any]) -> dict[str, Any]:
     recall = len(hit) / len(kw) if kw else 0.0
     marks = 0.0 if not answer.strip() else min(max_marks, round(max_marks * min(1.0, recall * 1.8) * 2) / 2)
     status = "correct" if marks >= max_marks else "wrong" if marks == 0 else "partially correct"
-    missing = sorted(kw - hit)[:3]
+    full_words = {w[:6]: w for w in re.findall(r"[a-z]+", key.lower())}
+    missing = [full_words.get(k, k) for k in sorted(kw - hit)][:3]
     mistakes = [] if status == "correct" else [{
         "mistake": "Answer is missing key points" if answer.strip() else "Question not attempted",
         "correction": f"Expected: {key}",
