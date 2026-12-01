@@ -90,38 +90,74 @@ class CvLineDetector:
 
 
 class PaddleLineDetector:
-    """PaddleOCR 3.x text detection + recognition (CPU build)."""
+    """PaddleOCR 3.x (CPU): text detection -> merge boxes into lines -> batched line recognition.
+
+    The detection/recognition modules are used directly: the all-in-one `PaddleOCR` pipeline
+    was ~15x slower on CPU in local tests (about 50 s vs 3 s per page).
+    """
 
     name = "paddle"
 
-    def __init__(self, lang: str = "en") -> None:
+    def __init__(self, lang: str = "en", det_model: str | None = "PP-OCRv5_mobile_det",
+                 rec_model: str | None = None) -> None:
         try:
-            from paddleocr import PaddleOCR
+            from paddleocr import TextDetection, TextRecognition
         except ImportError as exc:
             raise ImportError("paddleocr is not installed (pip install -r requirements.txt)") from exc
-        self.ocr = PaddleOCR(
-            lang=lang,
-            use_doc_orientation_classify=False,
-            use_doc_unwarping=False,
-            use_textline_orientation=False,
-        )
-        log.info("Loaded PaddleOCR (lang=%s)", lang)
+        rec_model = rec_model or ("en_PP-OCRv5_mobile_rec" if lang == "en" else "PP-OCRv5_mobile_rec")
+        self.det = TextDetection(model_name=det_model or "PP-OCRv5_mobile_det")
+        self.rec = TextRecognition(model_name=rec_model)
+        log.info("Loaded PaddleOCR modules (det=%s, rec=%s)", det_model, rec_model)
 
     def detect(self, image: Image.Image) -> list[OcrLine]:
-        results = self.ocr.predict(np.array(image.convert("RGB")))
-        lines: list[OcrLine] = []
-        for res in results or []:
-            data = res if "rec_texts" in res else res.json.get("res", {})
-            for text, score, poly in zip(data.get("rec_texts", []), data.get("rec_scores", []),
-                                         data.get("rec_polys", [])):
+        gray = np.array(image.convert("L"))
+        gray[gray > INK_THRESHOLD + 40] = 255  # whiten faint bleed-through so it is not detected as text
+        img = cv2.cvtColor(gray, cv2.COLOR_GRAY2RGB)
+        boxes: list[OcrLine] = []
+        for res in self.det.predict(img, batch_size=1):
+            data = res if "dt_polys" in res else res.json.get("res", {})
+            for poly in data.get("dt_polys", []):
                 pts = np.asarray(poly).reshape(-1, 2)
-                lines.append(OcrLine(
-                    text=str(text),
-                    confidence=float(score),
-                    box=BBox(x0=int(pts[:, 0].min()), y0=int(pts[:, 1].min()),
-                             x1=int(pts[:, 0].max()), y1=int(pts[:, 1].max())),
-                ))
-        return sorted(lines, key=lambda ln: (ln.box.y0, ln.box.x0))
+                boxes.append(OcrLine(text="", box=BBox(
+                    x0=max(0, int(pts[:, 0].min())), y0=max(0, int(pts[:, 1].min())),
+                    x1=int(pts[:, 0].max()), y1=int(pts[:, 1].max()))))
+        lines = merge_into_lines(boxes)
+        if not lines:
+            return []
+        crops = [img[ln.box.y0 : ln.box.y1 + 1, ln.box.x0 : ln.box.x1 + 1] for ln in lines]
+        for ln, res in zip(lines, self.rec.predict(crops, batch_size=16)):
+            data = res if "rec_text" in res else res.json.get("res", {})
+            ln.text, ln.confidence = str(data.get("rec_text", "")), float(data.get("rec_score", 0.0))
+        return lines
+
+
+def merge_into_lines(boxes: list[OcrLine], tolerance: float = 0.5) -> list[OcrLine]:
+    """Group word/phrase boxes that share a text line into one line each.
+
+    A box joins the current line if its vertical centre is within `tolerance` x the typical box
+    height of the line's mean centre (comparing to the mean, not the growing extent, stops
+    neighbouring lines from chaining together).
+    """
+    rows: list[list[OcrLine]] = []
+    for b in sorted(boxes, key=lambda ln: (ln.box.y0 + ln.box.y1) / 2):
+        cy, bh = (b.box.y0 + b.box.y1) / 2, b.box.y1 - b.box.y0
+        if rows:
+            row = rows[-1]
+            row_cy = sum((r.box.y0 + r.box.y1) / 2 for r in row) / len(row)
+            row_h = sum(r.box.y1 - r.box.y0 for r in row) / len(row)
+            if abs(cy - row_cy) <= tolerance * min(row_h, bh):
+                row.append(b)
+                continue
+        rows.append([b])
+    merged = []
+    for row in rows:
+        row.sort(key=lambda ln: ln.box.x0)
+        merged.append(OcrLine(
+            text=" ".join(r.text for r in row), confidence=min(r.confidence for r in row),
+            box=BBox(x0=min(r.box.x0 for r in row), y0=min(r.box.y0 for r in row),
+                     x1=max(r.box.x1 for r in row), y1=max(r.box.y1 for r in row)),
+        ))
+    return merged
 
 
 def get_line_detector(settings: Settings) -> LineDetector | None:
@@ -131,7 +167,7 @@ def get_line_detector(settings: Settings) -> LineDetector | None:
     if settings.ocr.backend == "none":
         return None
     try:
-        return PaddleLineDetector(settings.ocr.lang)
+        return PaddleLineDetector(settings.ocr.lang, settings.ocr.det_model, settings.ocr.rec_model)
     except Exception as exc:  # noqa: BLE001 - any import/runtime failure -> degrade gracefully
         log.warning("PaddleOCR unavailable (%s) - falling back to OpenCV line segmentation", exc)
         return CvLineDetector()
@@ -167,17 +203,28 @@ def locate_answers(lines: list[OcrLine], answers: list[tuple[int | None, str]],
     if n == 0:
         return [None] * len(answers)
 
-    # 1) Monotonic anchors: best-scoring line after the previous anchor.
+    # 1) Anchors. Pass A: lines starting with the answer's question number (reliable).
     starts: list[int | None] = [None] * len(answers)
     last = -1
-    for i, (qno, text) in enumerate(answers):
-        best_j, best_s = None, min_score
+    for i, (qno, _) in enumerate(answers):
         for j in range(last + 1, n):
+            m = NUMBER_RE.match(lines[j].text) if lines[j].text and qno is not None else None
+            if m and int(m.group(1)) == qno:
+                starts[i], last = j, j
+                break
+    # Pass B: fuzzy text match for the rest, only between the neighbouring number anchors.
+    for i, (qno, text) in enumerate(answers):
+        if starts[i] is not None:
+            continue
+        lo = max([s for s in starts[:i] if s is not None], default=-1) + 1
+        hi = min([s for s in starts[i + 1:] if s is not None], default=n)
+        best_j, best_s = None, min_score
+        for j in range(lo, hi):
             s = _anchor_score(lines[j], qno, text)
             if s > best_s:
                 best_j, best_s = j, s
         if best_j is not None:
-            starts[i], last = best_j, best_j
+            starts[i] = best_j
 
     # 1b) No text anchors (OpenCV boxes): answers usually start at the left edge with the
     #     question number while continuation lines are indented. Use that if counts agree.
@@ -223,3 +270,40 @@ def locate_answers(lines: list[OcrLine], answers: list[tuple[int | None, str]],
             x1=max(ln.box.x1 for ln in group), y1=max(ln.box.y1 for ln in group),
         ))
     return boxes
+
+
+# ------------------------------------------------------------- orientation
+def get_orientation_fn(settings: Settings):  # noqa: ANN201 - returns OrientationFn | None
+    """PaddleOCR page-orientation classifier (PP-LCNet doc_ori: 0/90/180/270) for real mode.
+
+    Returns a function rgb -> clockwise degrees to rotate so the page is upright, or None
+    (MOCK mode, disabled in config, or PaddleOCR missing).
+    """
+    if settings.mock_models or not settings.ocr.orientation_classifier or settings.ocr.backend == "none":
+        return None
+    try:
+        from paddleocr import DocImgOrientationClassification
+
+        clf = DocImgOrientationClassification(model_name="PP-LCNet_x1_0_doc_ori")
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Orientation classifier unavailable (%s) - relying on EXIF orientation only", exc)
+        return None
+
+    def orientation(rgb: np.ndarray) -> int:
+        try:
+            res = clf.predict(rgb, batch_size=1)
+            first = next(iter(res))
+            data = first if "label_names" in first else first.json.get("res", {})
+            angle = int(str(data["label_names"][0]))
+            score = float(data["scores"][0])
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Orientation classification failed: %s", exc)
+            return 0
+        if score < 0.8:
+            return 0
+        # The label is how far the content is rotated CLOCKWISE (verified locally with pages rotated
+        # by known amounts), so rotating clockwise by (360 - label) makes it upright.
+        return (360 - angle) % 360
+
+    log.info("Loaded PaddleOCR page-orientation classifier")
+    return orientation

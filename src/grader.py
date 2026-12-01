@@ -6,8 +6,8 @@ import logging
 import re
 
 from src.config import Settings
-from src.schemas import (GradeOutput, Mistake, OverallOutput, QuestionKey, QuestionResult, RetrievedContext,
-                         StudentAnswer)
+from src.schemas import (NO_KEY_LABEL, GradeOutput, KeySource, Mistake, OverallOutput, QuestionKey, QuestionResult,
+                         RetrievedContext, StudentAnswer)
 from src.vlm import InvalidModelOutput, VisionLanguageModel, generate_json, load_prompt
 
 log = logging.getLogger(__name__)
@@ -35,7 +35,8 @@ def not_attempted(key: QuestionKey, answer: StudentAnswer | None = None) -> Ques
         **_base(key, answer), status="wrong", marks_awarded=0.0,
         summary="Not attempted.",
         teacher_comment="You left this question blank. Always attempt every question; partial answers can earn marks.",
-        mistakes=[Mistake(mistake="No answer given", correction=f"Expected: {key.answer_key}")],
+        mistakes=[Mistake(mistake="No answer given",
+                          correction=f"Expected: {key.answer_key}" if key.answer_key else "Attempt this question.")],
     )
 
 
@@ -91,13 +92,53 @@ def grade_short(model: VisionLanguageModel, ctx: RetrievedContext, answer: Stude
 
 
 def grade_question(model: VisionLanguageModel, ctx: RetrievedContext, answer: StudentAnswer | None,
-                   settings: Settings) -> QuestionResult:
-    """Dispatch to MCQ or short-answer grading."""
+                   settings: Settings, key_source: KeySource = "dataset") -> QuestionResult:
+    """Dispatch to MCQ or short-answer grading against a retrieved key."""
     if ctx.key.qtype == "mcq":
         result = grade_mcq(ctx.key, answer)
         result.retrieval_method = ctx.method
-        return result
-    return grade_short(model, ctx, answer, settings)
+    else:
+        result = grade_short(model, ctx, answer, settings)
+    result.key_source = key_source
+    return result
+
+
+def grade_without_key(model: VisionLanguageModel, answer: StudentAnswer, settings: Settings, *,
+                      question: str = "", max_marks: float | None = None) -> QuestionResult:
+    """Fallback: no answer key and the question is not in ChromaDB.
+
+    The question text comes from the sheet (read by the VLM) or from the teacher's typed question;
+    the LLM grades with its own knowledge. The result is flagged as lower confidence.
+    """
+    question = (question or answer.question_text).strip()
+    marks = max_marks or answer.printed_max_marks or settings.fallback.default_max_marks
+    base = {"question_no": answer.question_no, "qtype": "short", "question": question or "(question not visible)",
+            "student_answer": answer.text, "max_marks": marks, "page": answer.page, "box": answer.box,
+            "key_source": "model_knowledge", "low_confidence": True, "retrieval_method": "none"}
+    if not answer.attempted:
+        return QuestionResult(**base, status="wrong", marks_awarded=0.0, summary="Not attempted.",
+                              teacher_comment="You left this question blank.")
+    if not question or not settings.fallback.enabled:
+        why = "the question is not visible on the sheet" if not question else "fallback grading is disabled"
+        return QuestionResult(**base, status="wrong", marks_awarded=0.0, needs_review=True,
+                              summary=f"Could not be graded: no answer key and {why}.",
+                              teacher_comment="Please add the question and answer key, or review manually.")
+    prompt = load_prompt(settings, "grade_no_key").format(
+        question=question, max_marks=f"{marks:g}", student_answer=answer.text.replace('"""', "'''"))
+    try:
+        out = generate_json(
+            model, prompt, GradeOutput, max_new_tokens=settings.generation.grade_max_new_tokens,
+            retries=settings.generation.max_retries, validate=lambda g: g.validate_against(marks),
+            meta={"task": "grade", "no_key": True, "answer": answer.text, "max_marks": marks},
+        )
+    except InvalidModelOutput as exc:
+        log.error("Q%d (no key) could not be graded: %s", answer.question_no, exc)
+        return QuestionResult(**base, status="wrong", marks_awarded=0.0, needs_review=True,
+                              summary="Could not be graded automatically.",
+                              teacher_comment="This answer needs a manual review by the teacher.")
+    return QuestionResult(**base, status=out.status, marks_awarded=out.marks_awarded,
+                          summary=f"{out.summary} ({NO_KEY_LABEL}.)", teacher_comment=out.teacher_comment,
+                          mistakes=out.mistakes)
 
 
 def overall_feedback(model: VisionLanguageModel, results: list[QuestionResult], settings: Settings) -> OverallOutput:
@@ -114,6 +155,9 @@ def overall_feedback(model: VisionLanguageModel, results: list[QuestionResult], 
         mcq_total=f"{sum(r.marks_awarded for r in mcq):g}", mcq_max=f"{sum(r.max_marks for r in mcq):g}",
         short_total=f"{sum(r.marks_awarded for r in short):g}", short_max=f"{sum(r.max_marks for r in short):g}",
         question_lines=lines,
+        key_note=(f"Note: {sum(r.low_confidence for r in results)} question(s) had no answer key and were graded "
+                  "from general knowledge (lower confidence); mention this." if any(r.low_confidence for r in results)
+                  else ""),
     )
     try:
         return generate_json(model, prompt, OverallOutput,

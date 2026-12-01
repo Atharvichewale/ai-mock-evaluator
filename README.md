@@ -7,7 +7,8 @@ feedback and an annotated copy of the sheet.
 
 | | |
 |---|---|
-| **Input** | Answer sheet as a PDF (multi-page) or an image |
+| **Input** | Any handwritten answer sheet: multi-page PDF, scan or **phone photo** (JPG/PNG/WebP/HEIC), any subject |
+| **Answer key** | Built-in Data Science exam, **your own question paper + key typed in the app**, or none (lower-confidence fallback) |
 | **Per question** | status (correct / partially correct / wrong), marks, summary, teacher comment, mistakes + corrections |
 | **Per sheet** | annotated PNG (ticks/crosses, notes, marks, total score box), overall summary + teacher comment, JSON report |
 | **Models** | Qwen3-VL-4B-Instruct (fp16), BAAI/bge-small-en-v1.5, PaddleOCR PP-OCRv5 |
@@ -32,18 +33,25 @@ flowchart LR
         C --> E1[bge-small-en-v1.5] --> DB[(ChromaDB<br/>metadata: question_no, max_marks, qtype)]
     end
 
+    subgraph Custom["Per request (optional): your question paper"]
+        UQ[Questions + answer key + max marks<br/>typed in the app] --> TMP[(Temporary ChromaDB<br/>collection)]
+    end
+
     subgraph Pipeline["Evaluate a sheet: src/pipeline.py"]
-        U[PDF / image] --> PP["Preprocess (OpenCV)<br/>deskew, denoise, CLAHE, skip blank pages"]
+        U[PDF / scan / phone photo] --> PP["Preprocess (OpenCV)<br/>EXIF + orientation, flatten photo,<br/>shadow removal, deskew, denoise, CLAHE"]
         PP --> V["Qwen3-VL: transcribe page<br/>JSON per question number"]
         PP --> O["PaddleOCR: text-line boxes"]
         V --> M["Match answers to regions"]
         O --> M
         V --> RET{"Retrieve<br/>filter question_no,<br/>fallback semantic"}
         DB --> RET
+        TMP --> RET
         RET -->|MCQ| G1[Exact match vs key]
         RET -->|short answer| G2["Qwen3-VL grades from retrieved<br/>key + rubric only (Pydantic JSON, 2 retries)"]
+        RET -->|no key found| G3["Qwen3-VL grades from the question read<br/>off the sheet + own knowledge<br/>⚠ No answer key – lower confidence"]
         G1 --> OV[Overall summary + comment]
         G2 --> OV
+        G3 --> OV
         OV --> A["Annotate (Pillow)"]
         M --> A
         A --> OUT[Annotated PNG + JSON report]
@@ -57,8 +65,8 @@ flowchart LR
 | Handwriting reading + grading | **Qwen3-VL-4B-Instruct**, fp16 (transformers) | Strong open-weight VLM for OCR/document reading; 4B in fp16 fits on one T4 |
 | Embeddings | **BAAI/bge-small-en-v1.5** (sentence-transformers) | Small (33M params, CPU-fast) and strong for retrieval |
 | Vector DB | **ChromaDB** (persistent) | Zero-ops, metadata filters (`question_no`) + cosine search |
-| Text-line boxes | **PaddleOCR 3.x** (PP-OCRv5, CPU) with an OpenCV fallback | Accurate line boxes so marks land next to the right answer |
-| Preprocessing | **OpenCV** | Deskew (Hough), median denoise, CLAHE contrast, blank-page detection |
+| Text-line boxes + page orientation | **PaddleOCR 3.x** (PP-OCRv5 mobile det/rec + PP-LCNet doc orientation, CPU), OpenCV fallback | Line boxes so marks land next to the right answer (~2-3 s/page on CPU); fixes sideways/upside-down photos |
+| Preprocessing | **OpenCV** + Pillow (+ pillow-heif) | EXIF rotation, page-edge detection + perspective warp, shadow removal, deskew, median denoise, CLAHE, blank pages |
 | PDF rendering | **PyMuPDF** | Pure-pip (no poppler install), fast |
 | Validation | **Pydantic v2** | Strict JSON contracts for every model output |
 | Annotation | **Pillow** | Ticks/crosses, notes panel, score box |
@@ -77,7 +85,7 @@ flowchart LR
     and can lose fine OCR detail, which is why it is not the default.
   - `qwen3vl-4b-fp32-2gpu`: safety net if fp16 ever overflows (Qwen was trained in bf16), producing NaN or garbage text.
 - **Which gave better results:** *to be filled after the Kaggle run*. Run notebook step 9 and compare
-  `results/summary.md` with `results/8b/summary.md` (see [Benchmark](#8-benchmark-results)).
+  `results/summary.md` with `results/8b/summary.md` (see [Benchmark](#9-benchmark-results)).
 - **bge-small** is enough here: the corpus has 35 short chunks, and most lookups are exact metadata filters.
 - **PaddleOCR** is used only for *where* the text is. Qwen3-VL reads handwriting far better than a line OCR, so
   its transcription is the one that gets graded.
@@ -101,6 +109,19 @@ flowchart LR
    `needs_review`.
 
 MCQs are graded by **exact match** against the retrieved key: no LLM is involved, so they are deterministic.
+
+**Which key is used for a sheet** (reported as `key_mode` in the JSON and shown in the app):
+
+| Mode | When | Grading reference |
+|---|---|---|
+| `custom` | You typed questions / an answer key in the app | A **temporary ChromaDB collection** built for that request (same chunking, embedding and retrieval as the built-in exam), deleted afterwards |
+| `dataset` | No key typed **and** the sheet's answers match the built-in exam | The persistent built-in collection |
+| `open` | No key typed and the sheet is something else | No key: the question is read off the sheet, the model grades from its own knowledge, every result is flagged **"No answer key – lower confidence"** |
+
+To decide `dataset` vs `open`, each short answer is compared with the **same-numbered** built-in chunk by cosine
+distance, and a majority must be closer than `rag.match_max_distance`. This stops a different exam's "Q21" from being
+graded against the Data Science key. The threshold was **calibrated locally with the real bge-small model**: real
+dataset answers were 0.12–0.29 from their key, answers from other subjects 0.47–0.70, so the threshold is **0.38**.
 
 ## 5. Dataset notes (findings and decisions)
 
@@ -138,7 +159,7 @@ python -m venv .venv
 pip install -r requirements-mock.txt
 $env:MOCK_MODELS="1"                   # bash: export MOCK_MODELS=1
 
-pytest                                 # 46 tests
+pytest                                 # 61 tests
 python scripts/ingest.py --reset       # build ChromaDB (mock embeddings)
 python app.py --no-share               # http://localhost:7860, click an example sheet
 python scripts/benchmark.py --limit 3  # needs data/Student_Pdf locally; writes results/mock/
@@ -147,7 +168,56 @@ python scripts/benchmark.py --limit 3  # needs data/Student_Pdf locally; writes 
 To rebuild the anonymised labels from the raw dataset: put `Teacher_manual_marks_Anonymized.csv`, `Student_Pdf/` and
 `Corrected_Pdf/` in `data/` and run `python scripts/prepare_data.py`.
 
-## 7. Run on Kaggle (real models, GPU T4 x2)
+## 7. Using your own question paper
+
+The app is not limited to the built-in exam. Upload **any** handwritten answer sheet (PDF, scan or phone photo,
+any subject), then optionally open **"Your own question paper"**:
+
+| Field | Example | Notes |
+|---|---|---|
+| **Question(s)** | `1. What is photosynthesis?`<br>`2. Which gas do plants absorb? A. O2 B. CO2` | Numbered `1.`, `1)`, `Q1:`; one unnumbered question = question 1 |
+| **Answer key / model answer** | `1. Plants make glucose from CO2 and water using sunlight.`<br>`2. B` | A single letter A-D = multiple choice (exact match) |
+| **Max marks** | `5` · `4, 1` · `1: 4, 2: 1` | One value for all, one per question, or by number. Default: 1 for MCQ, 5 otherwise |
+
+What happens:
+
+1. **With an answer key**, the questions and keys become RAG chunks in a **temporary ChromaDB collection** for that
+   request only. Answers are retrieved and graded exactly like the built-in exam, then the collection is deleted.
+   The table shows *Key source: your key*.
+2. **A question with no model answer**, or an answer on the sheet whose number is not in your key, is graded with
+   the model's own knowledge, using the question you typed or the one read from the sheet.
+3. **With no fields filled**, the app checks whether the sheet is the built-in Data Science exam (see
+   [How RAG is used](#4-how-rag-is-used)). If it isn't, the VLM reads each question (and any printed marks such as
+   `[5 marks]`) from the image and the LLM grades with its own knowledge. Only **Max marks** is used in this mode,
+   as the default for questions without printed marks.
+4. Every result graded without a key is marked **"No answer key – lower confidence"**: in the table (*Key source*),
+   in the JSON (`low_confidence: true`, `key_source: "model_knowledge"`), and on the annotated image (`*` next to
+   the marks plus a header note). If neither a key nor the question text is available, the answer is **not guessed**:
+   it is flagged `needs_review`.
+
+**Phone photos** go through extra preprocessing:
+- EXIF rotation
+- page-edge detection and perspective warp (snapped to A4 proportions)
+- shadow / uneven-lighting removal, applied only when the background brightness varies
+- a trained orientation classifier for sideways or upside-down pages (PaddleOCR PP-LCNet, real mode)
+- downscaling very large images to a 2339 px long side
+
+HEIC/HEIF photos are supported through `pillow-heif`.
+
+| Phone photo (input) | Annotated result (custom key, Q4 not in key) |
+|---|---|
+| ![phone photo](docs/images/phone_photo_input.png) | ![annotated](docs/images/custom_key_phone_photo_mock.png) |
+
+*(MOCK-mode demo: the transcription is faked, but preprocessing, temporary RAG collection, grading flow and
+annotation are real. Generated in `tests/test_own_paper.py`.)*
+
+**Tips for good results:** photograph the page flat, filling most of the frame on a darker background, in even
+light; keep question numbers visible; give a model answer with the key points you expect. Partial credit follows those points.
+
+**MOCK mode with your own image:** put a `<file>.mock.json` next to the image (`{"0": [{"question_no": 1,
+"question_text": "...", "answer": "..."}]}`) to fake the transcription; everything else runs for real.
+
+## 8. Run on Kaggle (real models, GPU T4 x2)
 
 **Upload the dataset to Kaggle (once).** The PDFs are not in the repo.
 1. On your laptop, zip the two PDF folders (PowerShell, from the repo root):
@@ -200,7 +270,7 @@ Useful commands (in a notebook cell):
 To add another model, add a profile (any `AutoModelForImageTextToText` checkpoint), or implement the one-method
 `VisionLanguageModel` interface in [src/vlm.py](src/vlm.py) (e.g. a vLLM client).
 
-## 8. Benchmark results
+## 9. Benchmark results
 
 `scripts/benchmark.py` runs the full pipeline on every sheet and compares against the teacher's marks
 (`data/teacher_marks.csv`). It reports status accuracy, the MAE of marks, % within ±1 mark and the average seconds per sheet,
@@ -223,7 +293,7 @@ and writes [results/benchmark.csv](results/) and [results/summary.md](results/).
 Definitions: *correct* = full marks, *wrong* = 0, otherwise *partially correct*. *Binary* accuracy compares full marks
 against anything less. MCQ ground truth = the option recorded in the CSV, checked against the teacher key.
 
-## 9. Sample output
+## 10. Sample output
 
 Annotated pages from a **MOCK-mode** run on `data/samples/Student_1.pdf`: real annotation code on the real scan,
 but fake grades. The side panel keeps notes off the handwriting; page 1 carries the boxed total.
@@ -234,7 +304,7 @@ but fake grades. The side panel keeps notes off the handwriting; page 1 carries 
 
 *Screenshot placeholder: Gradio app with real-model results (add `docs/images/app.png` after the Kaggle run).*
 
-## 10. Project structure
+## 11. Project structure
 
 ```
 app.py                     Gradio app (share=True)
@@ -242,27 +312,29 @@ config.yaml                all settings + model profiles
 src/
   config.py                settings loading (YAML + env), logging
   schemas.py               Pydantic v2 models (chunks, transcription, grade JSON, report)
-  preprocess.py            PDF/image loading, deskew, denoise, contrast, blank pages
+  preprocess.py            PDF/photo loading, EXIF, perspective flatten, shadows, orientation, deskew, contrast
   ocr.py                   PaddleOCR / OpenCV line boxes + answer-region matching
   vlm.py                   pluggable model layer (transformers / mock), JSON + retries
   reader.py                per-page transcription -> answers per question
-  rag.py                   parsing, embeddings, ChromaDB ingest + retrieval
-  grader.py                MCQ exact match, LLM short-answer grading, overall feedback
+  rag.py                   parsing, embeddings, ChromaDB ingest + retrieval (+ temporary per-request collections)
+  custom_key.py            parse a teacher-typed question paper / answer key / max marks
+  grader.py                MCQ exact match, RAG-grounded grading, no-key fallback, overall feedback
   annotate.py              annotated PNGs
   pipeline.py              Evaluator: end-to-end orchestration
   mock_data/               transcriptions of the 2 sample sheets (MOCK mode)
-prompts/                   transcribe / grade / overall / read_teacher_marks templates
+prompts/                   transcribe / grade / grade_no_key / overall / read_teacher_marks templates
 scripts/                   prepare_data.py, ingest.py, benchmark.py
-tests/                     46 pytest tests (MOCK mode)
+tests/                     61 pytest tests (MOCK mode)
 notebooks/kaggle_run.ipynb end-to-end Kaggle run
 data/                      questions, answer key, rubric notes, anonymised marks, 2 sample sheets
 results/                   benchmark.csv, summary.md (real runs only; mock runs go to results/mock/)
 ```
 
-## 11. Limitations
+## 12. Limitations
 
-- **Real-model paths are untested locally**: the laptop has no GPU. Everything is tested in MOCK mode, and the
-  Qwen3-VL / PaddleOCR / bge code paths are exercised for the first time on Kaggle.
+- **Qwen3-VL is untested locally**: the laptop has no GPU, so the transformers path runs for the first time on Kaggle.
+  PaddleOCR (line boxes, ~2-3 s/page on CPU, page orientation 22/24 rotations restored) and bge-small (threshold
+  calibration) **were** run locally on CPU; everything else is covered by 61 MOCK-mode tests.
 - Handwriting transcription errors carry through to grading. Very messy writing, crossed-out text and
   answers squeezed into margins are the hardest cases.
 - Answer-region matching relies on OCR recognising the written question number. When it can't, regions are
@@ -270,9 +342,17 @@ results/                   benchmark.csv, summary.md (real runs only; mock runs 
 - The short-answer answer keys are one sentence long. The added rubric notes are my interpretation and may differ
   from how this teacher marked. Teacher marking is itself noisy (see the dataset notes).
 - Speed: one VLM call per page plus one per attempted short answer, run sequentially (expect tens of seconds per sheet on a T4).
-- English only; tuned for this exam's format (numbered answers, MCQs 1-20).
+- **Grades without an answer key are less reliable**: they depend on the model's own subject knowledge and on reading
+  the question correctly from the sheet. They are always flagged, and should be reviewed.
+- Built-in-exam detection uses short answers (or a page of MCQ letters). A sheet with only one or two very short
+  answers may be classed as "open" and graded without the built-in key; typing the key avoids this.
+- Rotation: sideways/upside-down pages are fixed by EXIF or the PaddleOCR classifier (real mode). A hand-made
+  ink-profile heuristic was tested on the dataset and rejected as unreliable, so MOCK mode only applies EXIF.
+- Perspective correction needs the page edges to be visible against a darker background; a photo of a page on a white
+  table is only de-shadowed and deskewed.
+- English prompts and OCR (other languages need a different PaddleOCR recogniser and translated prompts).
 
-## 12. Future work
+## 13. Future work
 
 - **FastAPI backend** with async jobs, so a frontend or LMS can submit sheets.
 - **Docker** image (CUDA base) for one-command deployment.

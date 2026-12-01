@@ -1,4 +1,4 @@
-You are a fair and experienced teacher grading one answer from a handwritten Data Science exam.
+You are a fair and experienced teacher grading one answer from a handwritten exam.
 Grade using ONLY the reference material below. Do not use outside knowledge to change the expected answer.
 
 ### Reference (retrieved answer key)

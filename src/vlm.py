@@ -123,9 +123,19 @@ class MockVLM:
         return "```json\n" + json.dumps(payload, ensure_ascii=False) + "\n```"
 
     def _transcribe(self, meta: dict[str, Any]) -> list[dict[str, Any]]:
+        """Fake transcription, in priority order:
+        1) a sidecar file `<sheet file>.mock.json` ({"<page>": [answers]}) next to the uploaded file,
+        2) the built-in fixtures for the two sample sheets,
+        3) synthetic answers (built from the custom key if one was given).
+        """
         sheet, page = str(meta.get("sheet", "")), int(meta.get("page", 0))
+        source = meta.get("source")
+        if source and (side := Path(str(source) + ".mock.json")).exists():
+            return json.loads(side.read_text(encoding="utf-8")).get(str(page), [])
         if sheet in self.fixtures:
             return self.fixtures[sheet].get(str(page), [])
+        if meta.get("custom"):
+            return synthetic_custom_page(sheet, page, meta.get("keys") or {})
         return synthetic_page(sheet, page, meta.get("keys") or {})
 
 
@@ -148,6 +158,21 @@ def synthetic_page(sheet: str, page: int, keys: dict[int, str]) -> list[dict[str
     return out
 
 
+def synthetic_custom_page(sheet: str, page: int, keys: dict[int, str]) -> list[dict[str, Any]]:
+    """Fake answers for a user-supplied answer key: page 1 answers every question, partially."""
+    if page != 0:
+        return []
+    rng = random.Random(_seed(sheet, "custom"))
+    out = []
+    for q, key in sorted(keys.items()):
+        if len(key.strip()) == 1:  # MCQ letter
+            out.append({"question_no": q, "answer": rng.choice([key.strip().upper(), "A", "B", "C", "D"])})
+            continue
+        words = (key or "I think the answer is something about this topic").split()
+        out.append({"question_no": q, "answer": " ".join(words[: max(3, int(len(words) * rng.uniform(0.4, 1.0)))])})
+    return out
+
+
 # ----------------------------------------------------------- mock grading
 _STOP = set("the a an and or of to in is are be by for with on as it its that this into from which can will was "
             "were their there but not any two three one e.g eg".split())
@@ -160,6 +185,15 @@ def _keywords(text: str) -> set[str]:
 def mock_grade(meta: dict[str, Any]) -> dict[str, Any]:
     """Keyword-overlap grading that produces schema-valid, realistic feedback."""
     answer, key, max_marks = str(meta.get("answer", "")), str(meta.get("key", "")), float(meta.get("max_marks", 2))
+    if meta.get("no_key"):  # no answer key: fake "own knowledge" grade from answer length
+        words = len(answer.split())
+        marks = 0.0 if words == 0 else min(max_marks, round(max_marks * min(1.0, words / 25) * 2) / 2) or 0.5
+        status = "correct" if marks >= max_marks else "wrong" if marks == 0 else "partially correct"
+        return {"status": status, "marks_awarded": marks,
+                "summary": "Graded from general subject knowledge (no answer key was provided).",
+                "teacher_comment": "Add more detail and a concrete example to strengthen your answer.",
+                "mistakes": [] if status == "correct" else [
+                    {"mistake": "Answer lacks detail", "correction": "Explain the key idea fully with an example."}]}
     kw = _keywords(key)
     hit = kw & _keywords(answer)
     recall = len(hit) / len(kw) if kw else 0.0
@@ -280,18 +314,26 @@ def fit_image(image: Image.Image, max_pixels: int) -> Image.Image:
 
 
 def transcribe_page(model: VisionLanguageModel, image: Image.Image, settings: Settings, *,
-                    sheet: str = "", page: int = 0, keys: dict[int, str] | None = None) -> PageTranscription:
-    """Transcribe one page into per-question answers (strict JSON, retried)."""
-    d = settings.dataset
-    n_questions = d.mcq_count + 15 if not keys else max(keys)
-    prompt = load_prompt(settings, "transcribe").format(
-        num_questions=n_questions, mcq_count=d.mcq_count, first_short=d.mcq_count + 1)
+                    sheet: str = "", page: int = 0, keys: dict[int, str] | None = None,
+                    custom: bool = False, source: str | None = None) -> PageTranscription:
+    """Transcribe one page into per-question answers (strict JSON, retried). Works for any subject.
+
+    Args:
+        keys: {question_no: answer key} of the active key set (used for the exam hint / mock).
+        custom: True when the teacher supplied the question paper (the hint lists its numbers).
+        source: path of the uploaded file (mock sidecar lookup only).
+    """
+    hint = ""
+    if custom and keys:
+        hint = f" The question paper has question number(s): {', '.join(map(str, sorted(keys)))}."
+    prompt = load_prompt(settings, "transcribe").format(exam_hint=hint)
     result = generate_json(
         model, prompt, PageTranscription,
         images=[fit_image(image, settings.generation.max_image_pixels)],
         max_new_tokens=settings.generation.transcribe_max_new_tokens,
         retries=settings.generation.max_retries,
-        meta={"task": "transcribe", "sheet": sheet, "page": page, "keys": keys or {}},
+        meta={"task": "transcribe", "sheet": sheet, "page": page, "keys": keys or {}, "custom": custom,
+              "source": source},
     )
     log.info("Page %d: transcribed %d answer(s)", page, len(result.answers))
     return result

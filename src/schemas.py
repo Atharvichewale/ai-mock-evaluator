@@ -12,6 +12,9 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 Status = Literal["correct", "partially correct", "wrong"]
 QuestionType = Literal["mcq", "short"]
+KeySource = Literal["dataset", "custom", "model_knowledge"]  # where the grading reference came from
+KeyMode = Literal["dataset", "custom", "open"]                # how the whole sheet was graded
+NO_KEY_LABEL = "No answer key – lower confidence"
 
 
 # --------------------------------------------------------------------------- RAG
@@ -79,12 +82,23 @@ class TranscribedAnswer(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     question_no: int | None = Field(default=None, ge=1)
+    question_text: str = ""            # question as printed/written on the sheet, if visible
+    max_marks: float | None = None     # marks printed on the sheet (e.g. "[5 marks]"), if visible
     answer: str = ""
 
-    @field_validator("answer", mode="before")
+    @field_validator("answer", "question_text", mode="before")
     @classmethod
     def _none_to_empty(cls, v: object) -> str:
         return "" if v is None else str(v).strip()
+
+    @field_validator("max_marks", mode="before")
+    @classmethod
+    def _bad_marks_to_none(cls, v: object) -> float | None:
+        try:
+            f = float(v)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return None
+        return f if 0 < f <= 100 else None
 
 
 class PageTranscription(BaseModel):
@@ -100,6 +114,8 @@ class StudentAnswer(BaseModel):
 
     question_no: int
     text: str = ""
+    question_text: str = ""             # question read from the sheet (used when there is no key)
+    printed_max_marks: float | None = None
     page: int | None = None  # 0-based page index where the answer starts
     box: BBox | None = None  # region on that page (for annotation)
 
@@ -175,6 +191,8 @@ class QuestionResult(BaseModel):
     box: BBox | None = None
     retrieval_method: str | None = None
     needs_review: bool = False  # True if the grader fell back after invalid outputs
+    key_source: KeySource = "dataset"
+    low_confidence: bool = False  # graded without an answer key (model's own knowledge)
 
 
 class OverallOutput(BaseModel):
@@ -191,6 +209,7 @@ class SheetReport(BaseModel):
 
     sheet_name: str
     model_id: str
+    key_mode: KeyMode = "dataset"
     questions: list[QuestionResult]
     total_awarded: float
     total_max: float

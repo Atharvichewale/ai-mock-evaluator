@@ -15,7 +15,7 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
 from src.preprocess import PreparedPage
-from src.schemas import QuestionResult
+from src.schemas import NO_KEY_LABEL, QuestionResult
 
 log = logging.getLogger(__name__)
 
@@ -117,7 +117,7 @@ def annotate_page(page: PreparedPage, results: list[QuestionResult], *, header: 
 
         ny = max(y0, cursor)
         d.line([(bx, y0 + 4 * unit), (px - 2 * unit, ny + 6 * unit)], fill=color, width=unit)  # leader line
-        label = f"Q{r.question_no}  {r.marks_awarded:g}/{r.max_marks:g}"
+        label = f"Q{r.question_no}  {r.marks_awarded:g}/{r.max_marks:g}" + ("  *" if r.low_confidence else "")
         d.text((px, ny), label, font=f_mark, fill=color)
         note = note_text(r)
         if r.qtype == "mcq":  # keep MCQs to a single line so 20 of them fit on one page
@@ -126,6 +126,9 @@ def annotate_page(page: PreparedPage, results: list[QuestionResult], *, header: 
             ny += int(f_mark.size * 1.25) if hasattr(f_mark, "size") else 14 * unit
         else:
             ny += int(f_mark.size * 1.3) if hasattr(f_mark, "size") else 14 * unit
+            if r.low_confidence:  # always say why this grade is less reliable
+                d.text((px, ny), f"* {NO_KEY_LABEL}", font=f_note, fill=GREY)
+                ny += line_h
             if note:
                 chars = max(20, int((panel_w - 12 * unit) / (f_note.size * 0.52 if hasattr(f_note, "size") else 6)))
                 wrapped = textwrap.wrap(note, chars)
@@ -148,7 +151,12 @@ def annotate_sheet(pages: list[PreparedPage], results: list[QuestionResult], out
     total = sum(r.marks_awarded for r in results)
     max_total = sum(r.max_marks for r in results)
     unplaced = [r for r in results if r.box is None]
-    missing_note = ("Not attempted / not found: " + ", ".join(f"Q{r.question_no}" for r in unplaced)) if unplaced else ""
+    notes = []
+    if any(r.low_confidence for r in results):
+        notes.append(f"* {NO_KEY_LABEL} ({sum(r.low_confidence for r in results)} question(s))")
+    if unplaced:
+        notes.append("Not attempted / not found: " + ", ".join(f"Q{r.question_no}" for r in unplaced))
+    missing_note = "   |   ".join(notes)
 
     paths: list[Path] = []
     images: list[Image.Image] = []

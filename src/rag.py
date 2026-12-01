@@ -157,20 +157,45 @@ def get_embedder(settings: Settings) -> Embedder:
 class AnswerKeyStore:
     """Persistent ChromaDB collection of question chunks with retrieval helpers."""
 
-    def __init__(self, settings: Settings, embedder: Embedder | None = None, chroma_dir: Path | None = None) -> None:
+    def __init__(self, settings: Settings, embedder: Embedder | None = None, chroma_dir: Path | None = None,
+                 *, client: object | None = None, collection_name: str | None = None) -> None:
         import chromadb
 
         self.settings = settings
         self.embedder = embedder or get_embedder(settings)
-        path = chroma_dir or settings.resolve(settings.paths.chroma_dir)
-        path.mkdir(parents=True, exist_ok=True)
-        self.client = chromadb.PersistentClient(path=str(path))
+        if client is None:
+            path = chroma_dir or settings.resolve(settings.paths.chroma_dir)
+            path.mkdir(parents=True, exist_ok=True)
+            client = chromadb.PersistentClient(path=str(path))
+        self.client = client
         # Suffix by embedder so mock and real vectors (different spaces) never mix.
-        self.collection_name = f"{settings.rag.collection}_{self.embedder.name}"
-        self.collection = self.client.get_or_create_collection(
+        self.collection_name = collection_name or f"{settings.rag.collection}_{self.embedder.name}"
+        self.collection = self.client.get_or_create_collection(  # type: ignore[attr-defined]
             self.collection_name, embedding_function=None, metadata={"hnsw:space": "cosine"}
         )
         self._cache: dict[int, QuestionKey] = {}
+
+    @classmethod
+    def temporary(cls, settings: Settings, keys: list[QuestionKey], embedder: Embedder | None = None) -> "AnswerKeyStore":
+        """In-memory collection for ONE request (a user-supplied question paper / answer key).
+
+        Call `close()` when done; nothing is written to disk.
+        """
+        import uuid
+
+        import chromadb
+
+        store = cls(settings, embedder, client=chromadb.EphemeralClient(),
+                    collection_name=f"custom_{uuid.uuid4().hex[:12]}")
+        store.ingest(keys)
+        return store
+
+    def close(self) -> None:
+        """Drop a temporary collection."""
+        try:
+            self.client.delete_collection(self.collection_name)  # type: ignore[attr-defined]
+        except Exception:  # noqa: BLE001 - already gone
+            pass
 
     # -- ingest
     def ingest(self, keys: list[QuestionKey], reset: bool = False) -> int:
@@ -233,3 +258,12 @@ class AnswerKeyStore:
         md, dist = res["metadatas"][0][0], res["distances"][0][0]
         return RetrievedContext(key=QuestionKey.model_validate_json(md["key_json"]), method="semantic",
                                 score=float(dist))
+
+    def distance(self, question_no: int, text: str) -> float | None:
+        """Cosine distance between `text` and the chunk of `question_no` (None if no such chunk)."""
+        if not text.strip():
+            return None
+        res = self.collection.query(query_embeddings=[self.embedder.embed_query(text)], n_results=1,
+                                    where={"question_no": int(question_no)}, include=["distances"])
+        dists = res.get("distances") or [[]]
+        return float(dists[0][0]) if dists and dists[0] else None

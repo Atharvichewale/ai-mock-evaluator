@@ -27,15 +27,29 @@ preprocess:
   denoise: true
   contrast: true              # CLAHE
   blank_page_ink_ratio: 0.0015 # pages with less dark ink than this are skipped
+  perspective: true           # phone photos: find the page edges and warp them flat
+  shadow_removal: true        # applied only when the lighting is uneven (photos)
+  shadow_threshold: 0.25
+  rotation: true              # sideways / upside-down pages
 
 rag:
   collection: answer_keys
   embedding_model: BAAI/bge-small-en-v1.5
   top_k: 3
+  # A sheet counts as the built-in exam if its answers are this close (cosine distance) to the
+  # numbered built-in keys; otherwise answers are graded without a key (lower confidence).
+  match_max_distance: {bge: 0.38, mock: 0.85}  # calibrated, see README
 
 ocr:
   backend: paddle             # paddle | none
   lang: en
+  orientation_classifier: true  # PaddleOCR page-orientation model (real mode only)
+  det_model: PP-OCRv5_mobile_det # fast text-line detector (server model is ~5x slower on CPU)
+  rec_model: null              # null = en_PP-OCRv5_mobile_rec (English)
+
+fallback:                     # no answer key and question not in ChromaDB
+  enabled: true               # grade with the model's own knowledge, flagged "lower confidence"
+  default_max_marks: 5        # when neither the user nor the sheet states max marks
 
 # Pluggable model layer: pick a profile, no code changes needed.
 model:

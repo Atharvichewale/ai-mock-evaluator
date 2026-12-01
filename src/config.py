@@ -46,17 +46,34 @@ class PreprocessConfig(BaseModel):
     denoise: bool = True
     contrast: bool = True
     blank_page_ink_ratio: float = 0.0015
+    perspective: bool = True        # flatten phone photos (page-edge detection + warp)
+    shadow_removal: bool = True     # only applied when lighting is uneven
+    shadow_threshold: float = 0.25  # background brightness spread that triggers shadow removal
+    rotation: bool = True           # fix sideways / upside-down pages
 
 
 class RagConfig(BaseModel):
     collection: str = "answer_keys"
     embedding_model: str = "BAAI/bge-small-en-v1.5"
     top_k: int = 3
+    # Max cosine distance between an answer and the numbered built-in key for the sheet to count
+    # as the built-in exam (per embedder: bge is calibrated, mock is a hashed bag-of-words).
+    match_max_distance: dict[str, float] = Field(default_factory=lambda: {"bge": 0.38, "mock": 0.85})
 
 
 class OcrConfig(BaseModel):
     backend: Literal["paddle", "none"] = "paddle"
     lang: str = "en"
+    orientation_classifier: bool = True
+    det_model: str | None = "PP-OCRv5_mobile_det"  # None = PaddleOCR default (server, slower)
+    rec_model: str | None = None                    # None = en_PP-OCRv5_mobile_rec for English  # PaddleOCR page-orientation model (0/90/180/270) in real mode
+
+
+class FallbackConfig(BaseModel):
+    """Grading without an answer key (model's own knowledge, flagged as lower confidence)."""
+
+    enabled: bool = True
+    default_max_marks: float = 5.0  # used when neither the user nor the sheet gives max marks
 
 
 class ModelProfile(BaseModel):
@@ -95,6 +112,7 @@ class Settings(BaseModel):
     preprocess: PreprocessConfig = Field(default_factory=PreprocessConfig)
     rag: RagConfig = Field(default_factory=RagConfig)
     ocr: OcrConfig = Field(default_factory=OcrConfig)
+    fallback: FallbackConfig = Field(default_factory=FallbackConfig)
     model: ModelConfig = Field(default_factory=ModelConfig)
     generation: GenerationConfig = Field(default_factory=GenerationConfig)
     app: AppConfig = Field(default_factory=AppConfig)

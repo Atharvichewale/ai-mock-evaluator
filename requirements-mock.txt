@@ -4,6 +4,7 @@ pydantic==2.11.9
 pyyaml==6.0.2
 python-dotenv==1.1.1
 pillow==11.3.0
+pillow-heif==1.1.1          # HEIC/HEIF phone photos
 opencv-python-headless==4.12.0.88
 pymupdf==1.26.4
 pandas==2.2.3
