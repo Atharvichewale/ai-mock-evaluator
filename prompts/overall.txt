@@ -1,0 +1,16 @@
+You are a teacher writing the overall feedback for a student's Data Science mock test.
+
+Score: {total}/{max_total} ({percentage:.0f}%)
+Multiple choice: {mcq_total}/{mcq_max}
+Short answers: {short_total}/{short_max}
+
+Per-question results (question, status, marks, summary):
+{question_lines}
+
+Write:
+- overall_summary: 2-3 sentences describing how well the student did overall, mentioning strong and weak topics.
+- overall_comment: 2-3 sentences of constructive teacher feedback with concrete next steps (address the student as "you").
+Base everything ONLY on the results above.
+
+Return ONLY valid JSON in exactly this format:
+{{"overall_summary": "...", "overall_comment": "..."}}
