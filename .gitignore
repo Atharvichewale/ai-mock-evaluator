@@ -1,0 +1,36 @@
+# --- Privacy: raw dataset files contain real student names / institutional IDs ---
+A Dataset of Digitized Student Examination Papers,*/
+data/Student_MCQ.csv
+data/Teacher_manual_marks_Anonymized.csv
+data/file.txt
+# Full PDF sets live in a private Kaggle Dataset, not in git
+data/Student_Pdf/
+data/Corrected_Pdf/
+
+# --- Models, vector DB, outputs ---
+chroma_db/
+models/
+*.safetensors
+*.bin
+*.gguf
+results/*
+!results/.gitkeep
+!results/summary.md
+!results/benchmark.csv
+outputs/
+flagged/
+.gradio/
+
+# --- Env / Python ---
+.env
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ipynb_checkpoints/
+*.egg-info/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

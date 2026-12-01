@@ -1,0 +1,14 @@
+# Full dependencies for REAL mode (Kaggle GPU T4 x2, Python 3.11/3.12).
+# torch, torchvision and numpy are intentionally NOT pinned: Kaggle ships a CUDA build of
+# torch, and re-installing it (or pinning numpy) breaks other preinstalled packages.
+-r requirements-mock.txt
+
+# Models
+transformers==4.57.1          # first release with Qwen3-VL support
+accelerate==1.10.1            # device_map="auto" across both T4s
+bitsandbytes==0.48.1          # optional 4-bit loading
+sentence-transformers==5.1.1  # BAAI/bge-small-en-v1.5 embeddings
+
+# OCR (text-line boxes). CPU build on purpose: avoids CUDA clashes with torch on Kaggle.
+paddlepaddle==3.2.0
+paddleocr==3.2.0

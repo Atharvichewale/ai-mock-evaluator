@@ -1,0 +1,200 @@
+"""Pydantic v2 data models shared across the pipeline.
+
+The LLM must return JSON that validates against `GradeOutput` (per question) and
+`OverallOutput` (whole sheet). Everything else is internal pipeline state.
+"""
+
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+Status = Literal["correct", "partially correct", "wrong"]
+QuestionType = Literal["mcq", "short"]
+
+
+# --------------------------------------------------------------------------- RAG
+class QuestionKey(BaseModel):
+    """One question with its answer key and rubric (one RAG chunk)."""
+
+    question_no: int = Field(ge=1)
+    qtype: QuestionType
+    question: str
+    options: dict[str, str] = Field(default_factory=dict)  # MCQ only: {"A": "...", ...}
+    answer_key: str
+    rubric: str
+    max_marks: float = Field(gt=0)
+
+    def to_document(self) -> str:
+        """Text that gets embedded and stored in ChromaDB."""
+        opts = "\n".join(f"{k}. {v}" for k, v in self.options.items())
+        parts = [f"Question {self.question_no}: {self.question}"]
+        if opts:
+            parts.append(f"Options:\n{opts}")
+        parts += [f"Answer key: {self.answer_key}", f"Rubric: {self.rubric}",
+                  f"Max marks: {self.max_marks:g}"]
+        return "\n".join(parts)
+
+
+class RetrievedContext(BaseModel):
+    """Result of a RAG lookup for one student answer."""
+
+    key: QuestionKey
+    method: Literal["filter", "semantic"]
+    score: float | None = None  # cosine distance for semantic hits
+
+
+# ---------------------------------------------------------------------- Reading
+class BBox(BaseModel):
+    """Axis-aligned box in pixel coordinates of a page image."""
+
+    x0: int
+    y0: int
+    x1: int
+    y1: int
+
+    @model_validator(mode="after")
+    def _ordered(self) -> "BBox":
+        if self.x1 < self.x0 or self.y1 < self.y0:
+            raise ValueError(f"Invalid box: {self}")
+        return self
+
+
+class OcrLine(BaseModel):
+    """A text line detected by OCR."""
+
+    text: str
+    box: BBox
+    confidence: float = 1.0
+
+
+class TranscribedAnswer(BaseModel):
+    """One answer as read by the VLM from a page."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    question_no: int = Field(ge=1)
+    answer: str = ""
+
+    @field_validator("answer", mode="before")
+    @classmethod
+    def _none_to_empty(cls, v: object) -> str:
+        return "" if v is None else str(v).strip()
+
+
+class PageTranscription(BaseModel):
+    """VLM output for one page (strict JSON)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    answers: list[TranscribedAnswer] = Field(default_factory=list)
+
+
+class StudentAnswer(BaseModel):
+    """A student's answer to one question, merged across pages, with its location."""
+
+    question_no: int
+    text: str = ""
+    page: int | None = None  # 0-based page index where the answer starts
+    box: BBox | None = None  # region on that page (for annotation)
+
+    @property
+    def attempted(self) -> bool:
+        return bool(self.text.strip())
+
+
+# ---------------------------------------------------------------------- Grading
+class Mistake(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    mistake: str = Field(min_length=1)
+    correction: str = Field(min_length=1)
+
+
+class GradeOutput(BaseModel):
+    """Strict JSON the grader LLM must return for one question."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    status: Status
+    marks_awarded: float = Field(ge=0)
+    summary: str = Field(min_length=1)
+    teacher_comment: str = Field(min_length=1)
+    mistakes: list[Mistake] = Field(default_factory=list)
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def _normalise_status(cls, v: object) -> object:
+        if isinstance(v, str):
+            s = v.strip().lower().replace("_", " ").replace("-", " ")
+            if s in {"partial", "partially", "partly correct"}:
+                return "partially correct"
+            return s
+        return v
+
+    def validate_against(self, max_marks: float) -> "GradeOutput":
+        """Check marks are within range, in 0.5 steps, and consistent with status.
+
+        Raises:
+            ValueError: if the output is inconsistent (the grader then retries).
+        """
+        m = self.marks_awarded
+        if m > max_marks:
+            raise ValueError(f"marks_awarded {m} exceeds max_marks {max_marks}")
+        if abs(m * 2 - round(m * 2)) > 1e-6:
+            raise ValueError(f"marks_awarded {m} must be a multiple of 0.5")
+        expected: Status = (
+            "correct" if m >= max_marks else "wrong" if m == 0 else "partially correct"
+        )
+        if self.status != expected:
+            raise ValueError(
+                f"status '{self.status}' inconsistent with {m}/{max_marks} (expected '{expected}')"
+            )
+        return self
+
+
+class QuestionResult(BaseModel):
+    """Final per-question result shown to the user."""
+
+    question_no: int
+    qtype: QuestionType
+    question: str
+    student_answer: str
+    status: Status
+    marks_awarded: float
+    max_marks: float
+    summary: str
+    teacher_comment: str
+    mistakes: list[Mistake] = Field(default_factory=list)
+    page: int | None = None
+    box: BBox | None = None
+    retrieval_method: str | None = None
+    needs_review: bool = False  # True if the grader fell back after invalid outputs
+
+
+class OverallOutput(BaseModel):
+    """Strict JSON the LLM returns for the whole sheet."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    overall_summary: str = Field(min_length=1)
+    overall_comment: str = Field(min_length=1)
+
+
+class SheetReport(BaseModel):
+    """Everything produced for one answer sheet (exported as the JSON report)."""
+
+    sheet_name: str
+    model_id: str
+    questions: list[QuestionResult]
+    total_awarded: float
+    total_max: float
+    overall_summary: str
+    overall_comment: str
+    annotated_images: list[str] = Field(default_factory=list)
+    seconds: float = 0.0
+
+    @property
+    def percentage(self) -> float:
+        return 100.0 * self.total_awarded / self.total_max if self.total_max else 0.0

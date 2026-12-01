@@ -1,0 +1,75 @@
+# AI Mock Test Evaluator - configuration.
+# Env vars override: MOCK_MODELS, MODEL_PROFILE, DATA_PDF_DIR, LOG_LEVEL.
+
+mock_models: false            # true -> fake VLM/OCR/embeddings (CPU only)
+
+paths:
+  data_dir: data
+  pdf_dir: data               # folder that contains Student_Pdf/ and Corrected_Pdf/
+  samples_dir: data/samples
+  chroma_dir: chroma_db
+  results_dir: results
+  prompts_dir: prompts
+
+dataset:
+  questions_file: Question.txt
+  answer_key_file: answerkey.txt
+  teacher_marks_file: teacher_marks.csv   # anonymised (built by scripts/prepare_data.py)
+  mcq_count: 20
+  mcq_marks: 1.0
+  short_marks: 2.0
+
+pdf:
+  dpi: 200                    # render DPI for scanned PDFs
+
+preprocess:
+  deskew: true
+  denoise: true
+  contrast: true              # CLAHE
+  blank_page_ink_ratio: 0.004 # pages with less dark ink than this are skipped
+
+rag:
+  collection: answer_keys
+  embedding_model: BAAI/bge-small-en-v1.5
+  top_k: 3
+
+ocr:
+  backend: paddle             # paddle | none
+  lang: en
+
+# Pluggable model layer: pick a profile, no code changes needed.
+model:
+  profile: qwen3vl-4b
+  profiles:
+    qwen3vl-4b:               # default: fits on ONE T4 in fp16 (~9 GB weights)
+      backend: transformers
+      model_id: Qwen/Qwen3-VL-4B-Instruct
+      dtype: float16          # T4 has no bf16
+      device_map: "cuda:0"
+      load_in_4bit: false
+    qwen3vl-8b-2gpu:          # 8B fp16 (~17 GB) split across both T4s
+      backend: transformers
+      model_id: Qwen/Qwen3-VL-8B-Instruct
+      dtype: float16
+      device_map: auto
+      max_memory: {"0": "13GiB", "1": "13GiB"}
+      load_in_4bit: false
+    qwen3vl-8b-4bit:          # 8B in 4-bit NF4 on one T4 (~6 GB)
+      backend: transformers
+      model_id: Qwen/Qwen3-VL-8B-Instruct
+      dtype: float16
+      device_map: "cuda:0"
+      load_in_4bit: true
+    mock:
+      backend: mock
+      model_id: mock
+
+generation:
+  max_image_pixels: 2000000   # cap per page image sent to the VLM (~2 MP)
+  transcribe_max_new_tokens: 1536
+  grade_max_new_tokens: 512
+  max_retries: 2              # extra attempts when JSON is invalid
+
+app:
+  share: true
+  server_port: 7860

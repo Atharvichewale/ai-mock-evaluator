@@ -1,0 +1,12 @@
+# Lightweight dependencies for MOCK mode (laptop CPU, no model downloads).
+# Install with:  pip install -r requirements-mock.txt
+pydantic==2.11.9
+pyyaml==6.0.2
+python-dotenv==1.1.1
+pillow==11.3.0
+opencv-python-headless==4.12.0.88
+pymupdf==1.26.4
+pandas==2.2.3
+chromadb==1.0.20
+gradio==5.49.1
+pytest==8.4.2
