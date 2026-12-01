@@ -112,6 +112,11 @@ class MockVLM:
             payload = mock_grade(meta)
         elif task == "overall":
             payload = mock_overall(meta)
+        elif task == "teacher_marks":  # reading marks off a corrected sheet (benchmark fallback)
+            rng = random.Random(_seed(meta.get("sheet"), meta.get("page"), "marks"))
+            qs = rng.sample(range(21, 36), 5)
+            payload = {"marks": [{"question_no": q, "marks": rng.choice([0, 1, 1.5, 2])} for q in qs],
+                       "total": rng.randint(15, 40) if meta.get("page") == 0 else None}
         else:
             raise ValueError(f"MockVLM: unknown task {task!r}")
         # Wrap in a code fence like real chat models often do (exercises JSON extraction).

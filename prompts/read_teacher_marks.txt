@@ -1,0 +1,10 @@
+This image is one page of a student's exam answer sheet that a TEACHER has already marked
+(usually in red/different ink: ticks, crosses, a number written next to each short answer, and a circled total).
+
+Questions 21-35 are short answers worth 2 marks each. For every short answer on this page, read the mark the
+teacher wrote next to it (0, 0.5, 1, 1.5 or 2). A tick with no number means full marks (2); a cross means 0.
+If the page shows the circled overall total score, report it as "total", otherwise use null.
+Ignore the student's own writing except to find the question numbers.
+
+Return ONLY valid JSON in exactly this format:
+{"marks": [{"question_no": 21, "marks": 2}, {"question_no": 26, "marks": 1}], "total": 33}
