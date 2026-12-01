@@ -89,7 +89,10 @@ model:
       model_id: mock
 
 generation:
-  max_image_pixels: 3900000   # full page (1655x2339) is sent without downscaling
+  page_max_pixels: 1400000    # full page sent to the VLM. 3.9 MP caused CUDA OOM on a T4: Qwen3-VL's vision
+                              # encoder attends over all 16x16 patches (~15k at 3.9 MP) and the T4 has no flash attention
+  mcq_max_pixels: 2000000     # cropped MCQ tiles (higher detail where it matters)
+  oom_retry_scale: 0.6        # on CUDA OOM, retry once with images at 60% of the pixels
   transcribe_max_new_tokens: 1024
   grade_max_new_tokens: 300   # single-question grading (fallback path)
   grade_tokens_per_item: 110  # batch grading: output budget per answer

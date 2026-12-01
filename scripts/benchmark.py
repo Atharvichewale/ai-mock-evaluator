@@ -24,6 +24,7 @@ import logging
 import re
 import sys
 import time
+import traceback
 from datetime import datetime
 from pathlib import Path
 
@@ -96,7 +97,7 @@ def vlm_teacher_labels(ev: Evaluator, sheet_dir: Path, sheets: list[str]) -> pd.
             if page.is_blank:
                 continue
             out = generate_json(ev.model, load_prompt(s, "read_teacher_marks"), PageMarks,
-                                images=[fit_image(page.display, s.generation.max_image_pixels)],
+                                images=[fit_image(page.display, s.generation.page_max_pixels)],
                                 max_new_tokens=512, retries=s.generation.max_retries,
                                 meta={"task": "teacher_marks", "sheet": sheet, "page": page.index})
             for m in out.marks:
@@ -147,7 +148,40 @@ def compare(report: SheetReport, labels: pd.Series | None, mcq_key: dict[int, st
     return rows
 
 
-def summarise(df: pd.DataFrame, sheets: pd.DataFrame, settings: Settings, args: argparse.Namespace) -> str:
+def error_record(sheet: str, exc: BaseException) -> dict:
+    """What went wrong on a sheet, short enough for summary.md (full traceback tail in errors.json)."""
+    tb = traceback.format_exception(type(exc), exc, exc.__traceback__)
+    return {"sheet": sheet, "error": f"{type(exc).__name__}: {str(exc)[:500]}",
+            "where": "".join(tb[-3:]).strip()[-800:]}
+
+
+def errors_markdown(errors: list[dict]) -> list[str]:
+    if not errors:
+        return []
+    lines = ["", "## Errors and warnings", "", "| Sheet | Problem |", "|---|---|"]
+    for e in errors:
+        lines.append(f"| {e['sheet']} | {e['error'].replace('|', '/').replace(chr(10), ' ')} |")
+    lines += ["", "Tracebacks: `errors.json`."]
+    return lines
+
+
+def write_errors(out: Path, errors: list[dict]) -> None:
+    (out / "errors.json").write_text(json.dumps(errors, indent=1, ensure_ascii=False), encoding="utf-8")
+
+
+def failure_summary(out: Path, settings: Settings, errors: list[dict], what: str) -> None:
+    """summary.md when NO sheet succeeded: still record why, then exit non-zero."""
+    lines = ["# Benchmark results", "", f"- Date: {datetime.now():%Y-%m-%d %H:%M}",
+             f"- Model: `{settings.active_profile.model_id}` (profile `{settings.model.profile}`)", "",
+             f"**No sheet was {what} successfully.**", *errors_markdown(errors)]
+    (out / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    write_errors(out, errors)
+    print("\n".join(lines))  # final report to stdout (intended CLI output)
+    raise SystemExit(f"No sheets were {what} successfully - see {out / 'summary.md'}")
+
+
+def summarise(df: pd.DataFrame, sheets: pd.DataFrame, settings: Settings, args: argparse.Namespace,
+              errors: list[dict] | None = None) -> str:
     """Build results/summary.md."""
     ok = df[df["excluded"] == ""]
     short, mcq = ok[ok["qtype"] == "short"], ok[ok["qtype"] == "mcq"]
@@ -201,6 +235,7 @@ def summarise(df: pd.DataFrame, sheets: pd.DataFrame, settings: Settings, args: 
         "",
         "Status: correct = full marks, wrong = 0, otherwise partially correct. "
         "Binary accuracy compares 'full marks' vs 'not full marks'.",
+        *errors_markdown(errors or []),
     ]
     return "\n".join(lines) + "\n"
 
@@ -231,15 +266,19 @@ def mcq_only(ev: Evaluator, sheets: list[str], sheet_dir: Path, labels: pd.DataF
     """Fast check of MCQ reading only (no grading): accuracy of every source vs the teacher CSV."""
     numbers = [k.question_no for k in ev.keys if k.qtype == "mcq"]
     rows: list[dict] = []
+    errors: list[dict] = []
     t_start = time.perf_counter()
     for i, sheet in enumerate(sheets, 1):
         trace: dict = {}
         t0 = time.perf_counter()
         try:
-            ev.read(sheet_dir / f"{sheet}.pdf", sheet, trace=trace)
-        except Exception:  # noqa: BLE001
+            _, reading, _ = ev.read(sheet_dir / f"{sheet}.pdf", sheet, trace=trace)
+        except Exception as exc:  # noqa: BLE001
             log.exception("Sheet %s failed", sheet)
+            errors.append(error_record(sheet, exc))
             continue
+        errors += [{"sheet": sheet, "error": f"page {k + 1}: {v}" if k >= 0 else v, "where": ""}
+                   for k, v in reading.failed_pages.items()]
         mcq = trace.get("mcq") or {}
         sheet_rows = []
         for q in numbers:
@@ -256,9 +295,10 @@ def mcq_only(ev: Evaluator, sheets: list[str], sheet_dir: Path, labels: pd.DataF
         log.info("[%d/%d] %s MCQ correct (of %d): %s | %.1fs, ETA %.1f min", i, len(sheets), sheet, len(sheet_rows),
                  acc, time.perf_counter() - t0, per * (len(sheets) - i) / 60)
     if not rows:
-        raise SystemExit("No sheets were read successfully.")
+        failure_summary(out, ev.settings, errors, "read")
     df = pd.DataFrame(rows)
     df.to_csv(out / "mcq_reading.csv", index=False)
+    write_errors(out, errors)
     lines = ["# MCQ reading accuracy (vs teacher CSV letters)", "",
              f"- Sheets: {df['sheet'].nunique()}, answers: {len(df)}",
              f"- Model: `{ev.settings.active_profile.model_id}`, vote sources: {ev.settings.mcq.sources}", "",
@@ -267,6 +307,7 @@ def mcq_only(ev: Evaluator, sheets: list[str], sheet_dir: Path, labels: pd.DataF
         lines.append(f"| `{s}`{' (old: full-page transcription)' if s == 'page' else ' (new: vote)' if s == 'final' else ''}"
                      f" | {100 * (df[f'read_{s}'] == df['teacher_answer']).mean():.1f}% | "
                      f"{100 * (df[f'read_{s}'] != '').mean():.1f}% |")
+    lines += errors_markdown(errors)
     summary = "\n".join(lines) + "\n"
     (out / "mcq_summary.md").write_text(summary, encoding="utf-8")
     print(summary)  # final report to stdout (intended CLI output)
@@ -326,7 +367,7 @@ def main() -> None:
         mcq_only(ev, sheets, sheet_dir, labels, out, args.debug)
         return
 
-    rows, sheet_rows = [], []
+    rows, sheet_rows, errors = [], [], []
     t_start = time.perf_counter()
     for i, sheet in enumerate(sheets, 1):
         try:
@@ -334,9 +375,11 @@ def main() -> None:
             # mode="dataset": these ARE the built-in exam sheets - never let auto-detection pick "open".
             report = ev.evaluate(sheet_dir / f"{sheet}.pdf", sheet_name=sheet, out_dir=out / "outputs" / sheet,
                                  mode="dataset", trace=trace)
-        except Exception:  # noqa: BLE001 - keep benchmarking the other sheets
+        except Exception as exc:  # noqa: BLE001 - keep benchmarking the other sheets
             log.exception("Sheet %s failed", sheet)
+            errors.append(error_record(sheet, exc))
             continue
+        errors += [{"sheet": sheet, "error": w, "where": ""} for w in report.warnings]
         lab = labels.loc[sheet] if sheet in labels.index else None
         sheet_cmp = compare(report, lab, mcq_key)
         add_mcq_sources(sheet_cmp, trace)
@@ -352,11 +395,12 @@ def main() -> None:
                  i, len(sheets), sheet, report.total_awarded, t_total, per, per * (len(sheets) - i) / 60)
 
     if not rows:
-        raise SystemExit("No sheets were evaluated successfully.")
+        failure_summary(out, s, errors, "evaluated")
     df = pd.DataFrame(rows)
     sheets_df = pd.DataFrame(sheet_rows)
     df.to_csv(out / "benchmark.csv", index=False)
-    summary = summarise(df, sheets_df, s, args)
+    write_errors(out, errors)
+    summary = summarise(df, sheets_df, s, args, errors)
     (out / "summary.md").write_text(summary, encoding="utf-8")
     log.info("Saved %s and %s", out / "benchmark.csv", out / "summary.md")
     print(summary)  # final report to stdout (intended CLI output)

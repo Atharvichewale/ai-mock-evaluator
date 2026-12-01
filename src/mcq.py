@@ -136,7 +136,7 @@ def vlm_mcq_letters(model: VisionLanguageModel, tiles: list[Image.Image], mcq_nu
     valid = set(mcq_numbers)
     out: dict[int, str] = {}
     for i, tile in enumerate(tiles):
-        raw = model.generate(prompt, images=[fit_image(tile, settings.generation.max_image_pixels)],
+        raw = model.generate(prompt, images=[fit_image(tile, settings.generation.mcq_max_pixels)],
                              max_new_tokens=settings.mcq.max_new_tokens,
                              meta={"task": "read_mcq", "sheet": sheet, "page": page, "tile": i,
                                    "numbers": sorted(valid), "n_tiles": len(tiles)})

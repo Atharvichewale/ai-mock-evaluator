@@ -23,6 +23,7 @@ class SheetReading:
     answers: dict[int, StudentAnswer]
     lines: dict[int, list[OcrLine]] = field(default_factory=dict)            # page index -> OCR lines
     transcriptions: dict[int, PageTranscription] = field(default_factory=dict)
+    failed_pages: dict[int, str] = field(default_factory=dict)              # page index -> error
 
 
 def read_sheet(pages: list[PreparedPage], model: VisionLanguageModel, detector: LineDetector | None,
@@ -43,14 +44,29 @@ def read_sheet(pages: list[PreparedPage], model: VisionLanguageModel, detector: 
             log.info("Page %d looks blank (ink ratio %.4f) - skipped", p.index, p.ink_ratio)
     page_traces: dict[int, list[dict[str, Any]]] = {p.index: [] for p in live}
 
+    failed: dict[int, str] = {}
+
     def transcribe(p: PreparedPage) -> PageTranscription:
-        return transcribe_page(model, p.enhanced, settings, sheet=sheet_name, page=p.index, keys=keys,
-                               custom=custom, source=source, trace=page_traces[p.index])
+        # One bad page (e.g. CUDA OOM even after the lower-resolution retry) must not sink the sheet.
+        try:
+            return transcribe_page(model, p.enhanced, settings, sheet=sheet_name, page=p.index, keys=keys,
+                                   custom=custom, source=source, trace=page_traces[p.index])
+        except Exception as exc:  # noqa: BLE001
+            failed[p.index] = f"{type(exc).__name__}: {str(exc)[:300]}"
+            log.error("Page %d of %s could not be read: %s", p.index + 1, sheet_name or "sheet", failed[p.index])
+            return PageTranscription(answers=[])
 
     with ThreadPoolExecutor(max_workers=max(1, getattr(model, "parallelism", 1))) as pool:
         futures = {p.index: pool.submit(transcribe, p) for p in live}
         # OCR (CPU) runs meanwhile, in this thread: Paddle predictors are not shared across threads.
-        lines = {p.index: (detector.detect(p.enhanced) if detector else []) for p in live}
+        lines = {}
+        for p in live:
+            try:
+                lines[p.index] = detector.detect(p.enhanced) if detector else []
+            except Exception as exc:  # noqa: BLE001 - OCR only positions the marks; keep going
+                log.warning("OCR failed on page %d (%s: %s) - marks will be placed approximately",
+                            p.index + 1, type(exc).__name__, exc)
+                lines[p.index] = []
         transcriptions = {i: f.result() for i, f in futures.items()}
 
     answers: dict[int, StudentAnswer] = {}
@@ -87,7 +103,8 @@ def read_sheet(pages: list[PreparedPage], model: VisionLanguageModel, detector: 
             "warped": p.warped, "rotated": p.rotated, "shadow_removed": p.shadow_removed,
             "transcription": [a.model_dump() for a in transcriptions[p.index].answers] if p.index in transcriptions else [],
             "ocr_lines": [ln.text for ln in lines.get(p.index, [])],
-            "raw": page_traces.get(p.index, []),
+            "raw": page_traces.get(p.index, []), "error": failed.get(p.index),
         } for p in pages]
     log.info("Read %d answer(s) from %s", len(answers), sheet_name or "sheet")
-    return SheetReading(answers=dict(sorted(answers.items())), lines=lines, transcriptions=transcriptions)
+    return SheetReading(answers=dict(sorted(answers.items())), lines=lines, transcriptions=transcriptions,
+                        failed_pages=failed)

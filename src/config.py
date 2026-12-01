@@ -93,7 +93,9 @@ class ModelConfig(BaseModel):
 
 
 class GenerationConfig(BaseModel):
-    max_image_pixels: int = 3_900_000       # a full 1655x2339 page is NOT downscaled
+    page_max_pixels: int = 1_400_000        # full page sent to the VLM (3.9 MP caused CUDA OOM on a T4)
+    mcq_max_pixels: int = 2_000_000         # cropped MCQ tiles: small region, so letters stay large
+    oom_retry_scale: float = 0.6            # on CUDA OOM: retry once with images at 60% of the pixels
     transcribe_max_new_tokens: int = 1024
     grade_max_new_tokens: int = 300         # single-question grading (fallback)
     grade_tokens_per_item: int = 110        # batch grading budget per answer

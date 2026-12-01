@@ -192,6 +192,17 @@ def _result_from(it: GradeItem, out: GradeOutput) -> QuestionResult:
     )
 
 
+def _not_graded(it: GradeItem, reason: str) -> QuestionResult:
+    return QuestionResult(
+        question_no=it.answer.question_no, qtype="short", question=it.question or "(question not visible)",
+        student_answer=it.answer.text, max_marks=it.max_marks, page=it.answer.page, box=it.answer.box,
+        status="wrong", marks_awarded=0.0, needs_review=True,
+        summary=f"NOT GRADED ({reason}) - please grade manually.",
+        teacher_comment="This answer needs a manual review by the teacher.",
+        key_source=it.key_source if it.key and it.key.answer_key else "model_knowledge",
+        low_confidence=not (it.key and it.key.answer_key))
+
+
 def _grade_one(model: VisionLanguageModel, it: GradeItem, settings: Settings,
                trace: list[dict[str, Any]] | None) -> QuestionResult:
     """Single-question fallback (with its own retries)."""
@@ -228,8 +239,9 @@ def grade_batch(model: VisionLanguageModel, items: list[GradeItem], settings: Se
                      "key": it.key.answer_key if it.key else "", "max_marks": it.max_marks,
                      "no_key": not (it.key and it.key.answer_key)} for it in chunk]},
                 trace=trace)
-        except InvalidModelOutput as exc:
-            log.error("Batch grading failed for Q%s: %s", [it.answer.question_no for it in chunk], exc)
+        except Exception as exc:  # noqa: BLE001 - invalid JSON, CUDA OOM, ...: fall back per question
+            log.error("Batch grading failed for Q%s: %s: %s", [it.answer.question_no for it in chunk],
+                      type(exc).__name__, exc)
             return {}
         return {r.question_no: r for r in out.results}
 
@@ -245,8 +257,15 @@ def grade_batch(model: VisionLanguageModel, items: list[GradeItem], settings: Se
     if missing:
         log.warning("Re-grading %d answer(s) individually (missing from batch reply): Q%s",
                     len(missing), [it.answer.question_no for it in missing])
+        def safe_one(it: GradeItem) -> QuestionResult:
+            try:
+                return _grade_one(model, it, settings, trace)
+            except Exception as exc:  # noqa: BLE001 - e.g. CUDA OOM: visible "not graded", never silent
+                log.error("Q%d could not be graded: %s: %s", it.answer.question_no, type(exc).__name__, exc)
+                return _not_graded(it, f"{type(exc).__name__}: {str(exc)[:120]}")
+
         with ThreadPoolExecutor(max_workers=max(1, getattr(model, "parallelism", 1))) as pool:
-            for it, r in zip(missing, pool.map(lambda x: _grade_one(model, x, settings, trace), missing)):
+            for it, r in zip(missing, pool.map(safe_one, missing)):
                 results[it.answer.question_no] = r
     return results
 
@@ -276,8 +295,8 @@ def overall_feedback(model: VisionLanguageModel, results: list[QuestionResult], 
                              retries=settings.generation.max_retries,
                              meta={"task": "overall", "total": total, "max_total": max_total, "weak_questions": weak},
                              trace=trace)
-    except InvalidModelOutput as exc:
-        log.error("Overall feedback failed, using template: %s", exc)
+    except Exception as exc:  # noqa: BLE001 - invalid JSON or CUDA OOM: template instead
+        log.error("Overall feedback failed, using template: %s: %s", type(exc).__name__, exc)
         return OverallOutput(
             overall_summary=f"The student scored {total:g}/{max_total:g}.",
             overall_comment="Review the questions marked wrong or partially correct: " +

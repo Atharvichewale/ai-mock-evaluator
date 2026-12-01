@@ -17,6 +17,7 @@ import logging
 import queue
 import random
 import re
+import threading
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Protocol, TypeVar
@@ -50,11 +51,13 @@ class VisionLanguageModel(Protocol):
 class TransformersVLM:
     """Qwen3-VL through transformers. Greedy decoding for reproducible grading.
 
-    With `profile.devices` (e.g. ["cuda:0", "cuda:1"]) one replica is loaded per GPU and
-    `generate` is thread-safe: concurrent calls (pages, grading chunks) run on different GPUs.
+    With `profile.devices` (e.g. ["cuda:0", "cuda:1"]) one replica is loaded per GPU. Each replica
+    has its own lock, so a GPU runs exactly ONE generation at a time; the calling thread pins that
+    GPU as its current CUDA device for the whole call. After every call the CUDA cache is emptied
+    and the peak memory is logged. On CUDA OOM the call is retried once with smaller images.
     """
 
-    def __init__(self, profile: ModelProfile) -> None:
+    def __init__(self, profile: ModelProfile, image_cap: int | None = None, oom_retry_scale: float = 0.6) -> None:
         try:
             import torch
             from transformers import AutoModelForImageTextToText, AutoProcessor
@@ -65,6 +68,7 @@ class TransformersVLM:
 
         self.torch = torch
         self.model_id = profile.model_id
+        self.oom_retry_scale = oom_retry_scale
         base: dict[str, Any] = {"dtype": getattr(torch, profile.dtype), "attn_implementation": "sdpa"}
         if profile.max_memory:
             base["max_memory"] = {int(k) if str(k).isdigit() else k: v for k, v in profile.max_memory.items()}
@@ -76,35 +80,75 @@ class TransformersVLM:
         n_gpu = torch.cuda.device_count()
         devices = [d for d in (profile.devices or []) if int(d.split(":")[-1]) < n_gpu] or [profile.device_map]
         self.processor = AutoProcessor.from_pretrained(profile.model_id)
-        self.replicas = []
+        if image_cap:  # safety net: the processor itself never makes more patches than this
+            ip = getattr(self.processor, "image_processor", None)
+            try:
+                ip.size = {**dict(getattr(ip, "size", {}) or {}), "longest_edge": int(image_cap)}
+                if hasattr(ip, "max_pixels"):
+                    ip.max_pixels = int(image_cap)
+                log.info("Processor image cap: %.1f MP", image_cap / 1e6)
+            except Exception as exc:  # noqa: BLE001 - images are also resized before they get here
+                log.warning("Could not set processor max_pixels (%s); relying on fit_image", exc)
+        self.replicas: list[dict[str, Any]] = []
         for dev in devices:
-            log.info("Loading %s (%s, device_map=%s, 4bit=%s) ...", profile.model_id, profile.dtype, dev,
-                     profile.load_in_4bit)
-            self.replicas.append(
-                AutoModelForImageTextToText.from_pretrained(profile.model_id, device_map=dev, **base).eval())
+            log.info("Loading %s (%s) on %s (4bit=%s) ...", profile.model_id, profile.dtype, dev, profile.load_in_4bit)
+            model = AutoModelForImageTextToText.from_pretrained(profile.model_id, device_map=dev, **base).eval()
+            gpu = model.device if model.device.type == "cuda" else torch.device("cuda:0")
+            self.replicas.append({"model": model, "device": gpu, "lock": threading.Lock()})
         self.parallelism = len(self.replicas)
         self._free: queue.Queue = queue.Queue()
-        for r in self.replicas:
-            self._free.put(r)
-        log.info("Model ready: %d replica(s). GPU memory: %s", self.parallelism, ", ".join(
-            f"cuda:{i} {torch.cuda.memory_allocated(i) / 2**30:.1f} GiB" for i in range(n_gpu)))
+        for i in range(self.parallelism):
+            self._free.put(i)
+        log.info("Model ready: %d replica(s) on %s. Weights: %s", self.parallelism,
+                 [str(r["device"]) for r in self.replicas],
+                 ", ".join(f"cuda:{i} {torch.cuda.memory_allocated(i) / 2**30:.1f} GiB" for i in range(n_gpu)))
+
+    def _run(self, replica: dict[str, Any], prompt: str, images: list[Image.Image],
+             max_new_tokens: int) -> str:
+        content: list[dict[str, Any]] = [{"type": "image", "image": im} for im in images]
+        content.append({"type": "text", "text": prompt})
+        inputs = self.processor.apply_chat_template(
+            [{"role": "user", "content": content}], tokenize=True, add_generation_prompt=True,
+            return_dict=True, return_tensors="pt",
+        ).to(replica["device"])
+        with self.torch.inference_mode():
+            out = replica["model"].generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False)
+        new_tokens = out[:, inputs["input_ids"].shape[1]:]
+        return self.processor.batch_decode(new_tokens, skip_special_tokens=True)[0]
 
     def generate(self, prompt: str, images: list[Image.Image] | None = None,
                  max_new_tokens: int = 512, meta: dict[str, Any] | None = None) -> str:
-        content: list[dict[str, Any]] = [{"type": "image", "image": im} for im in images or []]
-        content.append({"type": "text", "text": prompt})
-        model = self._free.get()  # blocks until a replica (GPU) is free
+        torch = self.torch
+        images = list(images or [])
+        idx = self._free.get()  # blocks until a GPU replica is free
+        replica = self.replicas[idx]
+        dev = replica["device"]
+        what = f"{(meta or {}).get('task', '?')} page={(meta or {}).get('page', '-')}"
         try:
-            inputs = self.processor.apply_chat_template(
-                [{"role": "user", "content": content}], tokenize=True, add_generation_prompt=True,
-                return_dict=True, return_tensors="pt",
-            ).to(model.device)
-            with self.torch.inference_mode():
-                out = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False)
-            new_tokens = out[:, inputs["input_ids"].shape[1]:]
-            return self.processor.batch_decode(new_tokens, skip_special_tokens=True)[0]
+            with replica["lock"], torch.cuda.device(dev):  # one generation per GPU, pinned to that GPU
+                for attempt in range(2):
+                    torch.cuda.reset_peak_memory_stats(dev)
+                    pixels = sum(im.width * im.height for im in images)
+                    try:
+                        text = self._run(replica, prompt, images, max_new_tokens)
+                        log.info("GPU %s %s: %.2f MP, peak %.2f GiB", dev, what, pixels / 1e6,
+                                 torch.cuda.max_memory_allocated(dev) / 2**30)
+                        return text
+                    except torch.cuda.OutOfMemoryError:
+                        peak = torch.cuda.max_memory_allocated(dev) / 2**30
+                        torch.cuda.empty_cache()
+                        if attempt == 1 or not images:
+                            log.error("GPU %s %s: CUDA OOM at %.2f MP (peak %.2f GiB) - giving up", dev, what,
+                                      pixels / 1e6, peak)
+                            raise
+                        images = [fit_image(im, int(im.width * im.height * self.oom_retry_scale)) for im in images]
+                        log.warning("GPU %s %s: CUDA OOM at %.2f MP (peak %.2f GiB) - retrying at %.2f MP",
+                                    dev, what, pixels / 1e6, peak, sum(i.width * i.height for i in images) / 1e6)
+                    finally:
+                        torch.cuda.empty_cache()
         finally:
-            self._free.put(model)
+            self._free.put(idx)
+        raise RuntimeError("unreachable")
 
 
 class MockVLM:
@@ -261,16 +305,18 @@ def mock_overall(meta: dict[str, Any]) -> dict[str, Any]:
 
 # ----------------------------------------------------------------- factory
 @lru_cache(maxsize=2)
-def _load_model(profile_json: str) -> VisionLanguageModel:
+def _load_model(profile_json: str, image_cap: int, oom_retry_scale: float) -> VisionLanguageModel:
     profile = ModelProfile.model_validate_json(profile_json)
     if profile.backend == "mock":
         return MockVLM()
-    return TransformersVLM(profile)
+    return TransformersVLM(profile, image_cap=image_cap, oom_retry_scale=oom_retry_scale)
 
 
 def get_model(settings: Settings) -> VisionLanguageModel:
     """Return the (cached) model for the active profile."""
-    return _load_model(settings.active_profile.model_dump_json())
+    g = settings.generation
+    return _load_model(settings.active_profile.model_dump_json(), max(g.page_max_pixels, g.mcq_max_pixels),
+                       g.oom_retry_scale)
 
 
 def load_prompt(settings: Settings, name: str) -> str:
@@ -415,7 +461,7 @@ def transcribe_page(model: VisionLanguageModel, image: Image.Image, settings: Se
     prompt = load_prompt(settings, "transcribe").format(exam_hint=hint)
     result = generate_json(
         model, prompt, PageTranscription,
-        images=[fit_image(image, settings.generation.max_image_pixels)],
+        images=[fit_image(image, settings.generation.page_max_pixels)],
         max_new_tokens=settings.generation.transcribe_max_new_tokens,
         retries=settings.generation.max_retries,
         meta={"task": "transcribe", "sheet": sheet, "page": page, "keys": keys or {}, "custom": custom,

@@ -66,6 +66,7 @@ def score_markdown(report: SheetReport) -> str:
         f"✅ {counts['correct']}  🟠 {counts['partially correct']}  ❌ {counts['wrong']} · "
         f"{report.seconds:.1f}s · model `{report.model_id}`\n\n"
         f"**Graded against:** {MODE_TEXT[report.key_mode]}"
+        + "".join(f"\n\n⚠️ {w}" for w in report.warnings)
     )
 
 

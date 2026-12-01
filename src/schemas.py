@@ -281,6 +281,7 @@ class SheetReport(BaseModel):
     overall_comment: str
     annotated_images: list[str] = Field(default_factory=list)
     seconds: float = 0.0
+    warnings: list[str] = Field(default_factory=list)  # e.g. a page that could not be read (CUDA OOM)
 
     @property
     def percentage(self) -> float:

@@ -126,10 +126,11 @@ layouts the first version did not handle:
 
 MCQs are now read by three independent readers ([src/mcq.py](src/mcq.py)), combined per question:
 
-1. **crop**: the MCQ block is cropped from the page at **full resolution**, cut into tiles of ≤900 px height, and read by
-   the VLM with a dedicated prompt that only asks for `question number -> letter` ([prompts/read_mcq.txt](prompts/read_mcq.txt)).
-2. **page**: the letters from the full-page transcription (the old method). Pages are no longer downscaled
-   (`max_image_pixels` 2 MP → 3.9 MP = a full 1655×2339 page).
+1. **crop**: the MCQ block is cropped from the page at **full resolution**, cut into tiles of ≤900 px height
+   (≤2.0 MP each, `mcq_max_pixels`), and read by the VLM with a dedicated prompt that only asks for
+   `question number -> letter` ([prompts/read_mcq.txt](prompts/read_mcq.txt)). High resolution goes where it matters.
+2. **page**: the letters from the full-page transcription (the old method). Full pages are capped at
+   `page_max_pixels` = 1.4 MP (see "GPU memory" below).
 3. **ocr**: PaddleOCR lines parsed as `number letter`. The number comes from the line order, because handwritten
    numbers are often misread (`S.`=5, `IS`=15) while the letter is fine.
 
@@ -161,6 +162,22 @@ The first run took ~260 s per sheet. Changes:
   (~2-3 s/page instead of ~50 s with the all-in-one pipeline).
 
 Target: **< 90 s per sheet**. The benchmark prints seconds/sheet and the reading/grading split for every sheet.
+
+### GPU memory (fix for "CUDA OOM on GPU 1")
+
+The second Kaggle run sent full pages at 3.9 MP and ran out of memory on a T4 (14.5 GiB, of which the 4B fp16
+weights use 8.3 GiB). Qwen3-VL's vision encoder attends over every 16×16 patch (~15k patches at 3.9 MP), and the T4
+has no flash attention, so that attention costs several GiB. Fixes in [src/vlm.py](src/vlm.py):
+
+- **Image caps**: full pages ≤ **1.4 MP** (`page_max_pixels`), MCQ crop tiles ≤ 2.0 MP (`mcq_max_pixels`). The images are
+  resized before the processor sees them, and the processor's own `max_pixels` / `size.longest_edge` is set as a safety net.
+- **One generation per GPU**: each replica has its own lock, and a call runs entirely on that replica's GPU
+  (`torch.cuda.device(...)` is pinned for the whole call), so two pages can never share one GPU.
+- **Cache freed after every call** (`torch.cuda.empty_cache()`); the **peak GPU memory** is logged per call
+  (e.g. `GPU cuda:1 transcribe page=2: 1.40 MP, peak 10.9 GiB`).
+- **OOM → retry once at 60% of the pixels** (`oom_retry_scale`). If it still fails, only that page is skipped: the sheet
+  is still graded, the page is listed in the report's `warnings` and in `summary.md`, and its questions count as not
+  answered. MCQ crops, grading batches and the overall comment fail the same way, one piece at a time.
 
 ### Robust JSON (fix for "Q27 failed 3 times")
 
@@ -222,7 +239,7 @@ python -m venv .venv
 pip install -r requirements-mock.txt
 $env:MOCK_MODELS="1"                   # bash: export MOCK_MODELS=1
 
-pytest                                 # 83 tests
+pytest                                 # 89 tests
 python scripts/ingest.py --reset       # build ChromaDB (mock embeddings)
 python app.py --no-share               # http://localhost:7860, click an example sheet
 python scripts/benchmark.py --limit 3  # needs data/Student_Pdf locally; writes results/mock/
@@ -390,7 +407,7 @@ src/
   mock_data/               transcriptions of the 2 sample sheets (MOCK mode)
 prompts/                   transcribe / read_mcq / grade / grade_batch / grade_no_key / overall / read_teacher_marks
 scripts/                   prepare_data.py, ingest.py, benchmark.py
-tests/                     83 pytest tests (MOCK mode)
+tests/                     89 pytest tests (MOCK mode)
 notebooks/kaggle_run.ipynb end-to-end Kaggle run
 data/                      questions, answer key, rubric notes, anonymised marks, 2 sample sheets
 results/                   benchmark.csv, summary.md (real runs only; mock runs go to results/mock/)
@@ -410,9 +427,14 @@ results/                   benchmark.csv, summary.md (real runs only; mock runs 
 - Speed: per sheet, one VLM call per non-blank page, 1-2 MCQ crop calls, one grading call per 8 short answers and one
   overall call, spread over 2 GPUs. The < 90 s/sheet target is untested until the next Kaggle run.
 - MCQ OCR is erratic on this handwriting (see the table above); the VLM crop reader is expected to do most of the work.
-- PaddleOCR on Kaggle: the first run failed to import it (the real error was hidden). The import now logs the real
-  exception, happens before torch, and is never retried. Notebook cell 3b prints the error if it still fails. Without
-  PaddleOCR, OpenCV line boxes are used and the `ocr` MCQ reader is empty.
+- PaddleOCR on Kaggle failed with `ModuleNotFoundError: No module named 'langchain.docstore'`. PaddleX imports
+  `langchain.docstore` / `langchain.text_splitter` whenever **any** langchain is installed (only for its RAG retriever,
+  unused here), and Kaggle ships langchain 1.x, which removed them. Pinning langchain 0.3 would downgrade Kaggle's
+  langchain-core, so instead `src/ocr.py` registers those names right before importing PaddleOCR, pointing at the
+  real classes in `langchain_core` / `langchain_text_splitters` (or placeholders). Reproduced and verified locally with
+  langchain 1.5.2 ± langchain-community 0.4.2: plain `import paddleocr` fails, the app's import works and OCR runs.
+  The import also logs the real exception, runs before torch and is never retried. Without PaddleOCR the app falls
+  back to OpenCV line boxes and the `ocr` MCQ reader is empty.
 - **Grades without an answer key are less reliable**: they depend on the model's own subject knowledge and on reading
   the question correctly from the sheet. They are always flagged, and should be reviewed.
 - Built-in-exam detection uses short answers (or a page of MCQ letters). A sheet with only one or two very short

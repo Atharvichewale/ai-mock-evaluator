@@ -99,6 +99,66 @@ class PaddleUnavailable(RuntimeError):
 _PADDLE: dict[str, object] = {}
 
 
+def _ensure_langchain_compat() -> None:
+    """Make `import paddleocr` work when langchain >= 1.0 is installed (e.g. preinstalled on Kaggle).
+
+    PaddleX imports `langchain.docstore.document.Document`, `langchain.text_splitter` and
+    `langchain_community.vectorstores.FAISS` whenever *any* langchain is installed (it checks only
+    that the package exists, not its version). They are used only by PaddleX's RAG retriever, which
+    this project never calls, but langchain 1.x removed them, so the whole import fails with
+    "ModuleNotFoundError: No module named 'langchain.docstore'". For each missing name we register
+    a module that points to the real class in its new home (langchain_core / langchain_text_splitters)
+    or, if that is absent too, a placeholder. Nothing is changed when the real modules exist.
+    """
+    import importlib
+    import importlib.util
+    import sys
+    import types
+
+    shims = [
+        ("langchain", "langchain.docstore.document", "Document", ["langchain_core.documents"]),
+        ("langchain", "langchain.text_splitter", "RecursiveCharacterTextSplitter", ["langchain_text_splitters"]),
+        ("langchain_community", "langchain_community.vectorstores", "FAISS", []),
+    ]
+    for package, module_name, attr, providers in shims:
+        if importlib.util.find_spec(package) is None:
+            continue  # PaddleX skips the import when the package is not installed
+        try:
+            getattr(importlib.import_module(module_name), attr)
+            continue  # real module works
+        except Exception:  # noqa: BLE001 - missing or broken: replace below
+            pass
+        obj = None
+        for prov in providers:
+            try:
+                obj = getattr(importlib.import_module(prov), attr)
+                break
+            except Exception:  # noqa: BLE001
+                continue
+        if obj is None:
+            obj = type(attr, (), {"__doc__": "Placeholder: unused by this project (PaddleX RAG retriever)."})
+        parts = module_name.split(".")
+        for i in range(1, len(parts) + 1):
+            name = ".".join(parts[:i])
+            if name in sys.modules and i < len(parts):
+                continue
+            try:
+                if i < len(parts):
+                    importlib.import_module(name)
+                    continue
+            except Exception:  # noqa: BLE001
+                pass
+            mod = sys.modules.get(name) if i == len(parts) and name in sys.modules else None
+            if mod is None:
+                mod = types.ModuleType(name)
+                mod.__path__ = []  # behave like a package for sub-imports
+                sys.modules[name] = mod
+            if i > 1:
+                setattr(sys.modules[".".join(parts[: i - 1])], parts[i - 1], mod)
+        setattr(sys.modules[module_name], attr, obj)
+        log.info("langchain compat shim: %s.%s -> %s", module_name, attr, getattr(obj, "__module__", "placeholder"))
+
+
 def paddleocr_module():  # noqa: ANN201 - returns the paddleocr module
     """Import PaddleOCR exactly once per process and cache the module (or the original error).
 
@@ -112,6 +172,7 @@ def paddleocr_module():  # noqa: ANN201 - returns the paddleocr module
         raise _PADDLE["error"]  # type: ignore[misc]
     os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")  # skip slow connectivity checks
     try:
+        _ensure_langchain_compat()
         import paddleocr
     except Exception as exc:  # noqa: BLE001 - any failure is reported with its real cause
         log.error("PaddleOCR import failed: %s: %s", type(exc).__name__, exc, exc_info=True)
