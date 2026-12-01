@@ -54,6 +54,13 @@ model:
       device_map: auto
       max_memory: {"0": "13GiB", "1": "13GiB"}
       load_in_4bit: false
+    qwen3vl-4b-fp32-2gpu:     # fallback if fp16 ever gives NaN/garbage output (~18 GB over 2 T4s)
+      backend: transformers
+      model_id: Qwen/Qwen3-VL-4B-Instruct
+      dtype: float32
+      device_map: auto
+      max_memory: {"0": "13GiB", "1": "13GiB"}
+      load_in_4bit: false
     qwen3vl-8b-4bit:          # 8B in 4-bit NF4 on one T4 (~6 GB)
       backend: transformers
       model_id: Qwen/Qwen3-VL-8B-Instruct
