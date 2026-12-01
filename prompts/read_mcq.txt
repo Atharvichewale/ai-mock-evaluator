@@ -1,0 +1,13 @@
+This image is a cropped part of a student's handwritten answer sheet showing MULTIPLE-CHOICE answers.
+Each line has a question number followed by the chosen option letter (A, B, C or D), sometimes followed by the
+option text, e.g. "7. B", "7) b", "7, B. regression", "7 D, All of the mentioned".
+
+Read every line you can see and report question number -> chosen letter, for question numbers {first} to {last} only.
+Rules:
+- Read line by line, top to bottom. Keep each letter on the SAME line as its number; do not shift rows.
+- If a letter is crossed out and another written next to it, report the final (not crossed-out) letter.
+- If the letter is unreadable or missing, use "". Do not guess numbers that are not visible in this image.
+- Output only the letter, never the option text.
+
+Return ONLY valid JSON in exactly this format:
+{{"answers": {{"1": "B", "2": "C", "3": ""}}}}

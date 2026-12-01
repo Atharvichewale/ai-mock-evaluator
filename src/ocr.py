@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import re
 from difflib import SequenceMatcher
 from typing import Protocol
@@ -89,6 +90,38 @@ class CvLineDetector:
         return lines
 
 
+
+# ------------------------------------------------------------ PaddleOCR import
+class PaddleUnavailable(RuntimeError):
+    """PaddleOCR could not be imported; the message carries the REAL underlying error."""
+
+
+_PADDLE: dict[str, object] = {}
+
+
+def paddleocr_module():  # noqa: ANN201 - returns the paddleocr module
+    """Import PaddleOCR exactly once per process and cache the module (or the original error).
+
+    PaddleX (inside PaddleOCR) refuses to initialise twice ("PDX has already been initialized"),
+    so a failed or repeated import must never be retried. The real exception is logged with its
+    traceback instead of being reported as "not installed".
+    """
+    if "module" in _PADDLE:
+        return _PADDLE["module"]
+    if "error" in _PADDLE:
+        raise _PADDLE["error"]  # type: ignore[misc]
+    os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")  # skip slow connectivity checks
+    try:
+        import paddleocr
+    except Exception as exc:  # noqa: BLE001 - any failure is reported with its real cause
+        log.error("PaddleOCR import failed: %s: %s", type(exc).__name__, exc, exc_info=True)
+        err = PaddleUnavailable(f"PaddleOCR import failed: {type(exc).__name__}: {exc}")
+        _PADDLE["error"] = err
+        raise err from exc
+    _PADDLE["module"] = paddleocr
+    return paddleocr
+
+
 class PaddleLineDetector:
     """PaddleOCR 3.x (CPU): text detection -> merge boxes into lines -> batched line recognition.
 
@@ -99,20 +132,21 @@ class PaddleLineDetector:
     name = "paddle"
 
     def __init__(self, lang: str = "en", det_model: str | None = "PP-OCRv5_mobile_det",
-                 rec_model: str | None = None) -> None:
-        try:
-            from paddleocr import TextDetection, TextRecognition
-        except ImportError as exc:
-            raise ImportError("paddleocr is not installed (pip install -r requirements.txt)") from exc
+                 rec_model: str | None = None, whiten_above: int | None = None) -> None:
+        paddleocr = paddleocr_module()  # raises PaddleUnavailable with the real cause
+        TextDetection, TextRecognition = paddleocr.TextDetection, paddleocr.TextRecognition  # noqa: N806
         rec_model = rec_model or ("en_PP-OCRv5_mobile_rec" if lang == "en" else "PP-OCRv5_mobile_rec")
+        self.whiten_above = whiten_above
         self.det = TextDetection(model_name=det_model or "PP-OCRv5_mobile_det")
         self.rec = TextRecognition(model_name=rec_model)
         log.info("Loaded PaddleOCR modules (det=%s, rec=%s)", det_model, rec_model)
 
     def detect(self, image: Image.Image) -> list[OcrLine]:
-        gray = np.array(image.convert("L"))
-        gray[gray > INK_THRESHOLD + 40] = 255  # whiten faint bleed-through so it is not detected as text
-        img = cv2.cvtColor(gray, cv2.COLOR_GRAY2RGB)
+        img = np.array(image.convert("RGB"))
+        if self.whiten_above is not None:  # push faint bleed-through to white (see config ocr.whiten_above)
+            gray = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
+            gray[gray > self.whiten_above] = 255
+            img = cv2.cvtColor(gray, cv2.COLOR_GRAY2RGB)
         boxes: list[OcrLine] = []
         for res in self.det.predict(img, batch_size=1):
             data = res if "dt_polys" in res else res.json.get("res", {})
@@ -167,9 +201,11 @@ def get_line_detector(settings: Settings) -> LineDetector | None:
     if settings.ocr.backend == "none":
         return None
     try:
-        return PaddleLineDetector(settings.ocr.lang, settings.ocr.det_model, settings.ocr.rec_model)
+        return PaddleLineDetector(settings.ocr.lang, settings.ocr.det_model, settings.ocr.rec_model,
+                                  settings.ocr.whiten_above)
     except Exception as exc:  # noqa: BLE001 - any import/runtime failure -> degrade gracefully
-        log.warning("PaddleOCR unavailable (%s) - falling back to OpenCV line segmentation", exc)
+        log.warning("PaddleOCR unavailable (%s: %s) - falling back to OpenCV line segmentation",
+                    type(exc).__name__, exc)
         return CvLineDetector()
 
 
@@ -282,11 +318,10 @@ def get_orientation_fn(settings: Settings):  # noqa: ANN201 - returns Orientatio
     if settings.mock_models or not settings.ocr.orientation_classifier or settings.ocr.backend == "none":
         return None
     try:
-        from paddleocr import DocImgOrientationClassification
-
-        clf = DocImgOrientationClassification(model_name="PP-LCNet_x1_0_doc_ori")
+        clf = paddleocr_module().DocImgOrientationClassification(model_name="PP-LCNet_x1_0_doc_ori")
     except Exception as exc:  # noqa: BLE001
-        log.warning("Orientation classifier unavailable (%s) - relying on EXIF orientation only", exc)
+        log.warning("Orientation classifier unavailable (%s: %s) - relying on EXIF orientation only",
+                    type(exc).__name__, exc)
         return None
 
     def orientation(rgb: np.ndarray) -> int:

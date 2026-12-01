@@ -110,6 +110,69 @@ flowchart LR
 
 MCQs are graded by **exact match** against the retrieved key: no LLM is involved, so they are deterministic.
 
+### Reading multiple-choice answers (fix after the first Kaggle run)
+
+On the first real run only **45%** of MCQ letters were read correctly. A full A4 page was downscaled to ~2 MP, and a
+long column of `n. X` lines is easy for a VLM to misread or shift by a row. Looking at the dataset also showed
+layouts the first version did not handle:
+
+| Layout (sheet) | Example | Handling |
+|---|---|---|
+| Plain list (Student_1) | `7. B` | – |
+| Letter + option text (Student_9) | `D, All of the mentioned`, `B. regression` | letter before the option text |
+| Corrections (Student_2, 9) | `6. B C` (B crossed out), `B,8. C, Margin points` | the **last** standalone letter wins |
+| Circled numbers, boxed letters (Student_16, 19) | `② [A]` | ①–⑳ mapped to numbers, brackets ignored |
+| MCQs on the last page, numbers in the margin (Student_5) | | all pages are searched |
+
+MCQs are now read by three independent readers ([src/mcq.py](src/mcq.py)), combined per question:
+
+1. **crop**: the MCQ block is cropped from the page at **full resolution**, cut into tiles of ≤900 px height, and read by
+   the VLM with a dedicated prompt that only asks for `question number -> letter` ([prompts/read_mcq.txt](prompts/read_mcq.txt)).
+2. **page**: the letters from the full-page transcription (the old method). Pages are no longer downscaled
+   (`max_image_pixels` 2 MP → 3.9 MP = a full 1655×2339 page).
+3. **ocr**: PaddleOCR lines parsed as `number letter`. The number comes from the line order, because handwritten
+   numbers are often misread (`S.`=5, `IS`=15) while the letter is fine.
+
+Default `mcq.strategy: priority` with order `crop → page → ocr`: a lower source only fills gaps. `vote` (majority) is
+available. `benchmark.py --mcq-only` reports the accuracy of **each source separately**, so the "before" (`page`) and
+"after" (`final`) numbers come from one run.
+
+**Measured locally (CPU, real PaddleOCR, all 50 sheets, vs the teacher CSV letters)** for the OCR reader alone:
+
+| OCR reader version | MCQ letters correct |
+|---|---|
+| letter-at-end parser, first 2 pages | 51.0% |
+| + all pages, whiten > 170 | 45.4% |
+| + circled digits / boxed letters, whiten > 215 (final) | **54.4%** (letter found for 71%) |
+
+On an 8-sheet mixed subset the bleed-through whitening threshold mattered most: none 25.6%, 170 46.9%, 200 33.8%,
+**215 62.5%**. OCR alone stays erratic on this handwriting (some sheets 0/20, others 19/20), so it is the
+last-resort source. The VLM `crop` and `page` numbers need a GPU and are measured by notebook cell 7b.
+
+### Speed
+
+The first run took ~260 s per sheet. Changes:
+- **Both T4s used**: the 4B model is loaded once per GPU (`devices: [cuda:0, cuda:1]`), so pages and grading batches run in parallel.
+- **Batch grading**: all short answers of a sheet are graded in one call per 8 answers
+  ([prompts/grade_batch.txt](prompts/grade_batch.txt)) instead of one call each, with terse output (≤15-word summary and comment).
+- **Fewer tokens**: transcription omits empty fields; lower `max_new_tokens`.
+- **Blank pages skipped early**: no orientation, OCR or model work.
+- **OCR on the CPU in parallel**: PaddleOCR runs while the GPU transcribes; the det/rec modules are used directly
+  (~2-3 s/page instead of ~50 s with the all-in-one pipeline).
+
+Target: **< 90 s per sheet**. The benchmark prints seconds/sheet and the reading/grading split for every sheet.
+
+### Robust JSON (fix for "Q27 failed 3 times")
+
+- [src/vlm.py](src/vlm.py) `extract_json` repairs: code fences, `<think>` blocks, prose around the JSON, smart quotes,
+  trailing commas, Python literals / single quotes, raw newlines inside strings, and **truncated output** (closes
+  open strings and brackets).
+- Grades are **normalised instead of rejected**: marks like `"1.5/2"` are parsed, clamped to the range and rounded to 0.5,
+  and the status is derived from the marks. Only output without any marks is invalid and retried.
+- Every invalid output is logged with its **raw text** and stored in the debug trace.
+- Answers missing from a batch reply are re-graded one by one. If that also fails, the question is shown as
+  **"NOT GRADED … please grade manually"** (`needs_review`) in the table, the JSON and the image. Nothing is silently dropped.
+
 **Which key is used for a sheet** (reported as `key_mode` in the JSON and shown in the app):
 
 | Mode | When | Grading reference |
@@ -159,7 +222,7 @@ python -m venv .venv
 pip install -r requirements-mock.txt
 $env:MOCK_MODELS="1"                   # bash: export MOCK_MODELS=1
 
-pytest                                 # 61 tests
+pytest                                 # 83 tests
 python scripts/ingest.py --reset       # build ChromaDB (mock embeddings)
 python app.py --no-share               # http://localhost:7860, click an example sheet
 python scripts/benchmark.py --limit 3  # needs data/Student_Pdf locally; writes results/mock/
@@ -251,6 +314,8 @@ light; keep question numbers visible; give a model answer with the key points yo
 Useful commands (in a notebook cell):
 
 ```bash
+!python scripts/benchmark.py --mcq-only --limit 10 --debug   # MCQ reading per source (before/after), no grading
+!python scripts/benchmark.py --limit 3 --debug               # + results/debug/<sheet>_compare.csv and <sheet>.json
 !python scripts/benchmark.py --limit 3                       # quick check
 !python scripts/benchmark.py --sheets Student_1,Student_7    # specific sheets
 !MODEL_PROFILE=qwen3vl-8b-2gpu python scripts/benchmark.py --limit 10 --out results/8b
@@ -321,10 +386,11 @@ src/
   grader.py                MCQ exact match, RAG-grounded grading, no-key fallback, overall feedback
   annotate.py              annotated PNGs
   pipeline.py              Evaluator: end-to-end orchestration
+  mcq.py                   dedicated MCQ reading: crop + OCR + page readers, letter rules, combine
   mock_data/               transcriptions of the 2 sample sheets (MOCK mode)
-prompts/                   transcribe / grade / grade_no_key / overall / read_teacher_marks templates
+prompts/                   transcribe / read_mcq / grade / grade_batch / grade_no_key / overall / read_teacher_marks
 scripts/                   prepare_data.py, ingest.py, benchmark.py
-tests/                     61 pytest tests (MOCK mode)
+tests/                     83 pytest tests (MOCK mode)
 notebooks/kaggle_run.ipynb end-to-end Kaggle run
 data/                      questions, answer key, rubric notes, anonymised marks, 2 sample sheets
 results/                   benchmark.csv, summary.md (real runs only; mock runs go to results/mock/)
@@ -341,7 +407,12 @@ results/                   benchmark.csv, summary.md (real runs only; mock runs 
   estimated from indentation and answer length, so a mark can land a line too high or low.
 - The short-answer answer keys are one sentence long. The added rubric notes are my interpretation and may differ
   from how this teacher marked. Teacher marking is itself noisy (see the dataset notes).
-- Speed: one VLM call per page plus one per attempted short answer, run sequentially (expect tens of seconds per sheet on a T4).
+- Speed: per sheet, one VLM call per non-blank page, 1-2 MCQ crop calls, one grading call per 8 short answers and one
+  overall call, spread over 2 GPUs. The < 90 s/sheet target is untested until the next Kaggle run.
+- MCQ OCR is erratic on this handwriting (see the table above); the VLM crop reader is expected to do most of the work.
+- PaddleOCR on Kaggle: the first run failed to import it (the real error was hidden). The import now logs the real
+  exception, happens before torch, and is never retried. Notebook cell 3b prints the error if it still fails. Without
+  PaddleOCR, OpenCV line boxes are used and the `ocr` MCQ reader is empty.
 - **Grades without an answer key are less reliable**: they depend on the model's own subject knowledge and on reading
   the question correctly from the sheet. They are always flagged, and should be reviewed.
 - Built-in-exam detection uses short answers (or a page of MCQ letters). A sheet with only one or two very short

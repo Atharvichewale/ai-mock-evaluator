@@ -8,7 +8,9 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+import re
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 Status = Literal["correct", "partially correct", "wrong"]
 QuestionType = Literal["mcq", "short"]
@@ -133,14 +135,19 @@ class Mistake(BaseModel):
 
 
 class GradeOutput(BaseModel):
-    """Strict JSON the grader LLM must return for one question."""
+    """JSON the grader LLM returns for one question.
+
+    Parsing is deliberately forgiving (models often return "1.5/2", "Partially_Correct", or omit
+    a field); `normalise` then makes the result consistent instead of rejecting it. Only a
+    missing/unreadable `marks_awarded` makes the output invalid.
+    """
 
     model_config = ConfigDict(extra="ignore")
 
-    status: Status
+    status: Status | None = None
     marks_awarded: float = Field(ge=0)
-    summary: str = Field(min_length=1)
-    teacher_comment: str = Field(min_length=1)
+    summary: str = ""
+    teacher_comment: str = ""
     mistakes: list[Mistake] = Field(default_factory=list)
 
     @field_validator("status", mode="before")
@@ -148,10 +155,41 @@ class GradeOutput(BaseModel):
     def _normalise_status(cls, v: object) -> object:
         if isinstance(v, str):
             s = v.strip().lower().replace("_", " ").replace("-", " ")
-            if s in {"partial", "partially", "partly correct"}:
+            if s in {"partial", "partially", "partly correct", "partially right"}:
                 return "partially correct"
-            return s
+            if s in {"incorrect", "false", "not attempted"}:
+                return "wrong"
+            if s in {"right", "fully correct", "true"}:
+                return "correct"
+            return s if s in {"correct", "partially correct", "wrong"} else None
         return v
+
+    @field_validator("marks_awarded", mode="before")
+    @classmethod
+    def _parse_marks(cls, v: object) -> object:
+        if isinstance(v, str):  # "1.5", "1.5/2", "1.5 marks"
+            m = re.search(r"\d+(?:\.\d+)?", v)
+            return float(m.group()) if m else v
+        return v
+
+    @field_validator("mistakes", mode="before")
+    @classmethod
+    def _parse_mistakes(cls, v: object) -> object:
+        if v is None:
+            return []
+        if isinstance(v, list):  # allow plain strings: "missing X" -> {mistake, correction}
+            return [{"mistake": m, "correction": "-"} if isinstance(m, str) else m for m in v
+                    if not (isinstance(m, dict) and not (m.get("mistake") and m.get("correction")))]
+        return v
+
+    def normalise(self, max_marks: float) -> "GradeOutput":
+        """Clamp to [0, max], round to 0.5 and derive the status from the marks."""
+        m = min(max(self.marks_awarded, 0.0), max_marks)
+        m = round(m * 2) / 2
+        status: Status = "correct" if m >= max_marks else "wrong" if m == 0 else "partially correct"
+        return self.model_copy(update={"marks_awarded": m, "status": status,
+                                       "summary": self.summary or "Graded.",
+                                       "teacher_comment": self.teacher_comment or "-"})
 
     def validate_against(self, max_marks: float) -> "GradeOutput":
         """Check marks are within range, in 0.5 steps, and consistent with status.
@@ -172,6 +210,32 @@ class GradeOutput(BaseModel):
                 f"status '{self.status}' inconsistent with {m}/{max_marks} (expected '{expected}')"
             )
         return self
+
+
+class BatchGradeItem(GradeOutput):
+    question_no: int
+
+
+class BatchGradeOutput(BaseModel):
+    """JSON returned when several answers are graded in one call."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    results: list[BatchGradeItem] = Field(default_factory=list)
+
+    @field_validator("results", mode="before")
+    @classmethod
+    def _drop_bad_items(cls, v: object) -> object:
+        # Keep the items that parse; a single malformed entry must not sink the whole batch.
+        if not isinstance(v, list):
+            return v
+        good = []
+        for item in v:
+            try:
+                good.append(BatchGradeItem.model_validate(item))
+            except ValidationError:
+                continue
+        return good
 
 
 class QuestionResult(BaseModel):

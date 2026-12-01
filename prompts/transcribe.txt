@@ -6,12 +6,12 @@ Students may answer in any order, may copy the question before answering, and an
 Transcribe EVERY answer on this page exactly as written (keep the student's spelling and grammar mistakes; do not correct anything).
 Rules:
 - question_no: the question number the student or the printed paper shows (e.g. "21.", "21)", "Q21", "21/."). Use null if the answer has no number (e.g. text continuing from the previous page, or a single unnumbered answer).
-- question_text: the question itself if it is printed or written on the page (otherwise ""). Do NOT invent a question.
-- max_marks: the marks printed for that question (e.g. "[5 marks]", "(2)") if visible, otherwise null.
-- answer: the student's answer only. For multiple choice, just the chosen letter. Math: write formulas in plain text (e.g. x^2 + 3x = 10).
+- question_text: ONLY if a question is printed/written on the page and the answer is not a single letter: the question in at most 20 words. Omit the field otherwise. Do NOT invent a question.
+- max_marks: ONLY if marks are printed for that question (e.g. "[5 marks]", "(2)"). Omit the field otherwise.
+- answer: the student's answer only. For multiple choice, just the chosen letter (the final one if a letter was crossed out). Math: write formulas in plain text (e.g. x^2 + 3x = 10).
 - Ignore crossed-out text, faint mirrored text bleeding through from the back of the paper, page numbers, and page totals such as "1/total 3".
 - Ignore any teacher marks (ticks, crosses, scores) if present.
 - Keep answers in the order they appear on the page, top to bottom. If the page has no answers, return an empty list.
 
 Return ONLY valid JSON, no explanation, in exactly this format:
-{{"answers": [{{"question_no": 21, "question_text": "", "max_marks": null, "answer": "transcribed text"}}, {{"question_no": 1, "question_text": "", "max_marks": null, "answer": "B"}}]}}
+{{"answers": [{{"question_no": 1, "answer": "B"}}, {{"question_no": 21, "answer": "transcribed text"}}, {{"question_no": 3, "question_text": "What is X?", "max_marks": 5, "answer": "text"}}]}}

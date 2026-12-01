@@ -12,11 +12,14 @@ Usage:
     python scripts/benchmark.py --limit 3                 # quick test on 3 sheets
     python scripts/benchmark.py --sheets Student_1,Student_7
     python scripts/benchmark.py                           # all 50 sheets
+    python scripts/benchmark.py --mcq-only --limit 10     # fast: MCQ reading accuracy per source (before/after)
+    python scripts/benchmark.py --debug --limit 3         # + per-sheet "what the VLM read vs expected" files
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import re
 import sys
@@ -35,6 +38,7 @@ from src.schemas import SheetReport  # noqa: E402
 log = logging.getLogger("benchmark")
 
 TEACHER_KEY_OVERRIDES = {1: "D"}  # the teacher accepted D for Q1 (see README "Dataset notes")
+MCQ_SOURCES = ("page", "crop", "ocr", "final")
 
 
 def natural_key(name: str) -> tuple:
@@ -161,7 +165,9 @@ def summarise(df: pd.DataFrame, sheets: pd.DataFrame, settings: Settings, args: 
         ("Status accuracy, 3-class (all)", pct(ok["pred_status"] == ok["teacher_status"])),
         ("Correct/wrong accuracy, binary (all)", pct(binary(ok))),
         ("MCQ: correct/wrong accuracy", pct(mcq["pred_status"] == mcq["teacher_status"])),
-        ("MCQ: option read correctly (OCR)", pct(mcq["read_correct"].astype(bool)) if "read_correct" in mcq else "n/a"),
+        ("MCQ: option read correctly (final vote)", pct(mcq["read_correct"].astype(bool)) if "read_correct" in mcq else "n/a"),
+        *[(f"MCQ read correctly - source `{src}`{' (old method)' if src == 'page' else ''}",
+           pct(mcq[f"read_{src}"] == mcq["teacher_answer"])) for src in MCQ_SOURCES if f"read_{src}" in mcq],
         ("Short: status accuracy, 3-class", pct(short["pred_status"] == short["teacher_status"])),
         ("Short: correct/wrong accuracy, binary", pct(binary(short))),
         ("Short: MAE of marks (per question, /2)", num(short["abs_err"])),
@@ -199,6 +205,73 @@ def summarise(df: pd.DataFrame, sheets: pd.DataFrame, settings: Settings, args: 
     return "\n".join(lines) + "\n"
 
 
+def add_mcq_sources(rows: list[dict], trace: dict) -> None:
+    """Add per-source MCQ readings (page / crop / ocr / final) from the pipeline trace to the rows."""
+    mcq = trace.get("mcq") or {}
+    for row in rows:
+        if row["qtype"] == "mcq":
+            for src in MCQ_SOURCES:
+                row[f"read_{src}"] = (mcq.get(src) or {}).get(str(row["question_no"]), "")
+
+
+def save_debug(out: Path, sheet: str, rows: list[dict], trace: dict) -> None:
+    """Per-sheet debug files: what the models read vs what was expected, plus raw model outputs."""
+    dbg = out / "debug"
+    dbg.mkdir(parents=True, exist_ok=True)
+    cols = ["question_no", "qtype", "teacher_answer", *[f"read_{s}" for s in MCQ_SOURCES], "pred_answer",
+            "teacher_marks", "pred_marks", "abs_err", "pred_status", "teacher_status", "needs_review", "excluded"]
+    frame = pd.DataFrame(rows)
+    frame[[c for c in cols if c in frame.columns]].to_csv(dbg / f"{sheet}_compare.csv", index=False)
+    (dbg / f"{sheet}.json").write_text(json.dumps({"sheet": sheet, "compare": rows, "trace": trace}, indent=1,
+                                                  ensure_ascii=False, default=str), encoding="utf-8")
+
+
+def mcq_only(ev: Evaluator, sheets: list[str], sheet_dir: Path, labels: pd.DataFrame, out: Path,
+             debug: bool) -> None:
+    """Fast check of MCQ reading only (no grading): accuracy of every source vs the teacher CSV."""
+    numbers = [k.question_no for k in ev.keys if k.qtype == "mcq"]
+    rows: list[dict] = []
+    t_start = time.perf_counter()
+    for i, sheet in enumerate(sheets, 1):
+        trace: dict = {}
+        t0 = time.perf_counter()
+        try:
+            ev.read(sheet_dir / f"{sheet}.pdf", sheet, trace=trace)
+        except Exception:  # noqa: BLE001
+            log.exception("Sheet %s failed", sheet)
+            continue
+        mcq = trace.get("mcq") or {}
+        sheet_rows = []
+        for q in numbers:
+            expected = str(labels.loc[sheet, f"Q{q}"]).strip().upper() if sheet in labels.index else ""
+            if not expected:
+                continue
+            sheet_rows.append({"sheet": sheet, "question_no": q, "qtype": "mcq", "teacher_answer": expected,
+                               **{f"read_{s}": (mcq.get(s) or {}).get(str(q), "") for s in MCQ_SOURCES}})
+        rows += sheet_rows
+        if debug:
+            save_debug(out, sheet, sheet_rows, trace)
+        per = (time.perf_counter() - t_start) / i
+        acc = {s: sum(r[f"read_{s}"] == r["teacher_answer"] for r in sheet_rows) for s in MCQ_SOURCES}
+        log.info("[%d/%d] %s MCQ correct (of %d): %s | %.1fs, ETA %.1f min", i, len(sheets), sheet, len(sheet_rows),
+                 acc, time.perf_counter() - t0, per * (len(sheets) - i) / 60)
+    if not rows:
+        raise SystemExit("No sheets were read successfully.")
+    df = pd.DataFrame(rows)
+    df.to_csv(out / "mcq_reading.csv", index=False)
+    lines = ["# MCQ reading accuracy (vs teacher CSV letters)", "",
+             f"- Sheets: {df['sheet'].nunique()}, answers: {len(df)}",
+             f"- Model: `{ev.settings.active_profile.model_id}`, vote sources: {ev.settings.mcq.sources}", "",
+             "| Source | Correct | Read (non-empty) |", "|---|---|---|"]
+    for s in MCQ_SOURCES:
+        lines.append(f"| `{s}`{' (old: full-page transcription)' if s == 'page' else ' (new: vote)' if s == 'final' else ''}"
+                     f" | {100 * (df[f'read_{s}'] == df['teacher_answer']).mean():.1f}% | "
+                     f"{100 * (df[f'read_{s}'] != '').mean():.1f}% |")
+    summary = "\n".join(lines) + "\n"
+    (out / "mcq_summary.md").write_text(summary, encoding="utf-8")
+    print(summary)  # final report to stdout (intended CLI output)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--limit", type=int, default=None, help="Only evaluate the first N sheets")
@@ -207,6 +280,10 @@ def main() -> None:
     parser.add_argument("--labels", choices=["auto", "csv", "vlm"], default="auto",
                         help="Ground truth source (auto = CSV if present, else VLM-read Corrected_Pdf)")
     parser.add_argument("--out", type=Path, default=None, help="Output folder (default: results/, or results/mock/ in MOCK mode)")
+    parser.add_argument("--debug", action="store_true",
+                        help="Save per sheet what the models read vs the expected answers (+ raw outputs) to <out>/debug/")
+    parser.add_argument("--mcq-only", action="store_true",
+                        help="Only read the sheets and report MCQ reading accuracy per source (fast, no grading)")
     args = parser.parse_args()
 
     setup_logging()
@@ -245,16 +322,27 @@ def main() -> None:
     else:
         args.label_source = f"{s.dataset.teacher_marks_file} (teacher)"
 
+    if args.mcq_only:
+        mcq_only(ev, sheets, sheet_dir, labels, out, args.debug)
+        return
+
     rows, sheet_rows = [], []
     t_start = time.perf_counter()
     for i, sheet in enumerate(sheets, 1):
         try:
-            report = ev.evaluate(sheet_dir / f"{sheet}.pdf", sheet_name=sheet, out_dir=out / "outputs" / sheet)
+            trace: dict = {}
+            # mode="dataset": these ARE the built-in exam sheets - never let auto-detection pick "open".
+            report = ev.evaluate(sheet_dir / f"{sheet}.pdf", sheet_name=sheet, out_dir=out / "outputs" / sheet,
+                                 mode="dataset", trace=trace)
         except Exception:  # noqa: BLE001 - keep benchmarking the other sheets
             log.exception("Sheet %s failed", sheet)
             continue
         lab = labels.loc[sheet] if sheet in labels.index else None
-        rows += compare(report, lab, mcq_key)
+        sheet_cmp = compare(report, lab, mcq_key)
+        add_mcq_sources(sheet_cmp, trace)
+        rows += sheet_cmp
+        if args.debug:
+            save_debug(out, sheet, sheet_cmp, trace)
         t_total = float(lab["total"]) if lab is not None and str(lab.get("total", "")).strip() else float("nan")
         sheet_rows.append({"sheet": sheet, "pred_total": report.total_awarded, "teacher_total": t_total,
                            "total_abs_err": abs(report.total_awarded - t_total), "seconds": report.seconds})

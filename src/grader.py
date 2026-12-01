@@ -1,24 +1,33 @@
-"""Grading: deterministic MCQ scoring + LLM grading of short answers from retrieved context."""
+"""Grading: deterministic MCQ scoring + LLM grading of short answers from retrieved context.
+
+Short answers of a sheet are graded in BATCHES (one model call per `grade_batch_size` answers,
+batches in parallel on the GPU replicas). Answers missing from a batch reply are re-graded one
+by one; if that also fails they are flagged `needs_review` - never silently dropped.
+"""
 
 from __future__ import annotations
 
 import logging
 import re
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from typing import Any
 
 from src.config import Settings
-from src.schemas import (NO_KEY_LABEL, GradeOutput, KeySource, Mistake, OverallOutput, QuestionKey, QuestionResult,
-                         RetrievedContext, StudentAnswer)
+from src.mcq import choice_from_text
+from src.schemas import (NO_KEY_LABEL, BatchGradeOutput, GradeOutput, KeySource, Mistake, OverallOutput,
+                         QuestionKey, QuestionResult, RetrievedContext, StudentAnswer)
 from src.vlm import InvalidModelOutput, VisionLanguageModel, generate_json, load_prompt
 
 log = logging.getLogger(__name__)
 
-LETTER_RE = re.compile(r"(?<![A-Za-z])([A-Da-d])(?![A-Za-z])")
+ANS_PREFIX_RE = re.compile(r"^\s*(ans(wer)?|option|opt|choice)\s*[:.\-]?\s*", re.IGNORECASE)
 
 
 def parse_choice(text: str) -> str | None:
-    """Extract the chosen option letter from a transcribed MCQ answer ('B', 'b)', 'Ans: C')."""
-    m = LETTER_RE.search(text.strip())
-    return m.group(1).upper() if m else None
+    """Chosen option letter of an MCQ answer: 'B', 'b)', 'Ans: C', 'D, All of the mentioned',
+    'B,8. C' (crossed-out B -> C). Shares the rule used by the MCQ readers (src/mcq.py)."""
+    return choice_from_text(ANS_PREFIX_RE.sub("", text.strip()))
 
 
 def _base(key: QuestionKey, answer: StudentAnswer | None) -> dict:
@@ -61,7 +70,7 @@ def grade_mcq(key: QuestionKey, answer: StudentAnswer | None) -> QuestionResult:
 
 
 def grade_short(model: VisionLanguageModel, ctx: RetrievedContext, answer: StudentAnswer | None,
-                settings: Settings) -> QuestionResult:
+                settings: Settings, trace: list[dict[str, Any]] | None = None) -> QuestionResult:
     """Grade a short answer with the LLM using ONLY the retrieved key + rubric."""
     key = ctx.key
     if answer is None or not answer.attempted:
@@ -75,14 +84,15 @@ def grade_short(model: VisionLanguageModel, ctx: RetrievedContext, answer: Stude
             model, prompt, GradeOutput,
             max_new_tokens=settings.generation.grade_max_new_tokens,
             retries=settings.generation.max_retries,
-            validate=lambda g: g.validate_against(key.max_marks),
+            validate=lambda g: g.normalise(key.max_marks),
             meta={"task": "grade", "answer": answer.text, "key": key.answer_key, "max_marks": key.max_marks},
+            trace=trace,
         )
     except InvalidModelOutput as exc:
         log.error("Q%d could not be graded automatically: %s", key.question_no, exc)
         return QuestionResult(
             **_base(key, answer), status="wrong", marks_awarded=0.0, needs_review=True,
-            summary="Could not be graded automatically.",
+            summary="NOT GRADED: the model output could not be parsed - please grade manually.",
             teacher_comment="This answer needs a manual review by the teacher.",
             retrieval_method=ctx.method,
         )
@@ -104,7 +114,8 @@ def grade_question(model: VisionLanguageModel, ctx: RetrievedContext, answer: St
 
 
 def grade_without_key(model: VisionLanguageModel, answer: StudentAnswer, settings: Settings, *,
-                      question: str = "", max_marks: float | None = None) -> QuestionResult:
+                      question: str = "", max_marks: float | None = None,
+                      trace: list[dict[str, Any]] | None = None) -> QuestionResult:
     """Fallback: no answer key and the question is not in ChromaDB.
 
     The question text comes from the sheet (read by the VLM) or from the teacher's typed question;
@@ -128,20 +139,120 @@ def grade_without_key(model: VisionLanguageModel, answer: StudentAnswer, setting
     try:
         out = generate_json(
             model, prompt, GradeOutput, max_new_tokens=settings.generation.grade_max_new_tokens,
-            retries=settings.generation.max_retries, validate=lambda g: g.validate_against(marks),
-            meta={"task": "grade", "no_key": True, "answer": answer.text, "max_marks": marks},
+            retries=settings.generation.max_retries, validate=lambda g: g.normalise(marks),
+            meta={"task": "grade", "no_key": True, "answer": answer.text, "max_marks": marks}, trace=trace,
         )
     except InvalidModelOutput as exc:
         log.error("Q%d (no key) could not be graded: %s", answer.question_no, exc)
         return QuestionResult(**base, status="wrong", marks_awarded=0.0, needs_review=True,
-                              summary="Could not be graded automatically.",
+                              summary="NOT GRADED: the model output could not be parsed - please grade manually.",
                               teacher_comment="This answer needs a manual review by the teacher.")
     return QuestionResult(**base, status=out.status, marks_awarded=out.marks_awarded,
                           summary=f"{out.summary} ({NO_KEY_LABEL}.)", teacher_comment=out.teacher_comment,
                           mistakes=out.mistakes)
 
 
-def overall_feedback(model: VisionLanguageModel, results: list[QuestionResult], settings: Settings) -> OverallOutput:
+@dataclass
+class GradeItem:
+    """One short answer to grade. `key` None = no answer key (graded from model knowledge)."""
+
+    answer: StudentAnswer
+    key: QuestionKey | None
+    question: str
+    max_marks: float
+    key_source: KeySource = "dataset"
+    retrieval_method: str | None = None
+    ctx: RetrievedContext | None = None
+
+
+def _items_block(items: list[GradeItem]) -> str:
+    parts = []
+    for it in items:
+        lines = [f"### Item: question_no {it.answer.question_no}", f"Question: {it.question or '(not visible)'}"]
+        if it.key and it.key.answer_key:
+            lines += [f"Answer key: {it.key.answer_key}", f"Rubric: {it.key.rubric}"]
+        else:
+            lines.append("Answer key: (none)")
+        lines += [f"Max marks: {it.max_marks:g}", f'Student answer: """{it.answer.text.replace(chr(34) * 3, "")}"""']
+        parts.append("\n".join(lines))
+    return "\n\n".join(parts)
+
+
+def _result_from(it: GradeItem, out: GradeOutput) -> QuestionResult:
+    no_key = not (it.key and it.key.answer_key)
+    out = out.normalise(it.max_marks)
+    return QuestionResult(
+        question_no=it.answer.question_no, qtype="short", question=it.question or "(question not visible)",
+        student_answer=it.answer.text, max_marks=it.max_marks, page=it.answer.page, box=it.answer.box,
+        status=out.status or "wrong", marks_awarded=out.marks_awarded,
+        summary=f"{out.summary} ({NO_KEY_LABEL}.)" if no_key else out.summary,
+        teacher_comment=out.teacher_comment, mistakes=out.mistakes,
+        key_source="model_knowledge" if no_key else it.key_source, low_confidence=no_key,
+        retrieval_method="none" if no_key else it.retrieval_method,
+    )
+
+
+def _grade_one(model: VisionLanguageModel, it: GradeItem, settings: Settings,
+               trace: list[dict[str, Any]] | None) -> QuestionResult:
+    """Single-question fallback (with its own retries)."""
+    if it.key and it.key.answer_key and it.ctx is not None:
+        r = grade_short(model, it.ctx, it.answer, settings, trace=trace)
+        r.key_source = it.key_source
+        return r
+    return grade_without_key(model, it.answer, settings, question=it.question, max_marks=it.max_marks, trace=trace)
+
+
+def grade_batch(model: VisionLanguageModel, items: list[GradeItem], settings: Settings,
+                trace: list[dict[str, Any]] | None = None) -> dict[int, QuestionResult]:
+    """Grade many short answers with few model calls. Returns {question_no: result} for ALL items."""
+    g = settings.generation
+    results: dict[int, QuestionResult] = {}
+    todo: list[GradeItem] = []
+    for it in items:  # answers that cannot be graded never reach the model
+        if not it.answer.attempted:
+            continue
+        if not (it.key and it.key.answer_key) and not it.question.strip():
+            results[it.answer.question_no] = grade_without_key(model, it.answer, settings, max_marks=it.max_marks)
+        else:
+            todo.append(it)
+    chunks = [todo[i:i + g.grade_batch_size] for i in range(0, len(todo), g.grade_batch_size)]
+    prompt_tpl = load_prompt(settings, "grade_batch")
+
+    def run(chunk: list[GradeItem]) -> dict[int, GradeOutput]:
+        try:
+            out = generate_json(
+                model, prompt_tpl.format(items=_items_block(chunk)), BatchGradeOutput,
+                max_new_tokens=g.grade_tokens_per_item * len(chunk) + 64, retries=g.max_retries,
+                meta={"task": "grade_batch", "items": [
+                    {"question_no": it.answer.question_no, "answer": it.answer.text,
+                     "key": it.key.answer_key if it.key else "", "max_marks": it.max_marks,
+                     "no_key": not (it.key and it.key.answer_key)} for it in chunk]},
+                trace=trace)
+        except InvalidModelOutput as exc:
+            log.error("Batch grading failed for Q%s: %s", [it.answer.question_no for it in chunk], exc)
+            return {}
+        return {r.question_no: r for r in out.results}
+
+    with ThreadPoolExecutor(max_workers=max(1, getattr(model, "parallelism", 1))) as pool:
+        replies = list(pool.map(run, chunks))
+    missing: list[GradeItem] = []
+    for chunk, reply in zip(chunks, replies):
+        for it in chunk:
+            if it.answer.question_no in reply:
+                results[it.answer.question_no] = _result_from(it, reply[it.answer.question_no])
+            else:
+                missing.append(it)
+    if missing:
+        log.warning("Re-grading %d answer(s) individually (missing from batch reply): Q%s",
+                    len(missing), [it.answer.question_no for it in missing])
+        with ThreadPoolExecutor(max_workers=max(1, getattr(model, "parallelism", 1))) as pool:
+            for it, r in zip(missing, pool.map(lambda x: _grade_one(model, x, settings, trace), missing)):
+                results[it.answer.question_no] = r
+    return results
+
+
+def overall_feedback(model: VisionLanguageModel, results: list[QuestionResult], settings: Settings,
+                     trace: list[dict[str, Any]] | None = None) -> OverallOutput:
     """Overall summary + teacher comment for the whole sheet (LLM, with a template fallback)."""
     total = sum(r.marks_awarded for r in results)
     max_total = sum(r.max_marks for r in results)
@@ -161,9 +272,10 @@ def overall_feedback(model: VisionLanguageModel, results: list[QuestionResult], 
     )
     try:
         return generate_json(model, prompt, OverallOutput,
-                             max_new_tokens=settings.generation.grade_max_new_tokens,
+                             max_new_tokens=settings.generation.overall_max_new_tokens,
                              retries=settings.generation.max_retries,
-                             meta={"task": "overall", "total": total, "max_total": max_total, "weak_questions": weak})
+                             meta={"task": "overall", "total": total, "max_total": max_total, "weak_questions": weak},
+                             trace=trace)
     except InvalidModelOutput as exc:
         log.error("Overall feedback failed, using template: %s", exc)
         return OverallOutput(

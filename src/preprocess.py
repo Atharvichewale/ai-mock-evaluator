@@ -208,6 +208,12 @@ def preprocess_page(img: Image.Image, cfg: PreprocessConfig, index: int = 0,
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
     warped, rotated, shadow = False, 0, False
 
+    # Blank / bleed-through-only pages: skip all further work (they are never sent to a model).
+    early_ratio = ink_ratio(gray)
+    if early_ratio < cfg.blank_page_ink_ratio and find_page_quad(gray) is None:
+        im = Image.fromarray(rgb)
+        return PreparedPage(index=index, display=im, enhanced=im, angle=0.0, ink_ratio=early_ratio, is_blank=True)
+
     if cfg.perspective and (quad := find_page_quad(gray)) is not None:
         rgb = warp_to_page(rgb, quad)
         gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)

@@ -16,7 +16,12 @@ SHORT = QuestionKey(question_no=31, qtype="short", question="What does K represe
                     rubric="K = number of clusters", max_marks=2)
 
 
-@pytest.mark.parametrize(("text", "letter"), [("C", "C"), ("c)", "C"), ("Ans: b", "B"), ("6.B C", "B"), ("??", None)])
+@pytest.mark.parametrize(("text", "letter"), [
+    ("C", "C"), ("c)", "C"), ("Ans: b", "B"), ("??", None),
+    ("6.B C", "C"),                       # Student_2: B crossed out, C written (teacher CSV: C)
+    ("D, All of the mentioned", "D"), ("B. regression", "B"), ("A.TP/(TP+FN)", "A"),
+    ("B,8. C, Margin points", "C"),       # Student_9: corrected answer with option text
+])
 def test_parse_choice(text: str, letter: str | None) -> None:
     assert parse_choice(text) == letter
 
@@ -40,14 +45,14 @@ def test_short_answer_mock_grades() -> None:
 
 
 class _InconsistentModel:
-    """Always says 'correct' with 1/2 marks -> fails validation every time."""
+    """Always answers without any marks -> invalid every time."""
 
     model_id = "bad"
     calls = 0
 
     def generate(self, prompt, images=None, max_new_tokens=512, meta=None):  # noqa: ANN001
         self.calls += 1
-        return json.dumps({"status": "correct", "marks_awarded": 1, "summary": "s", "teacher_comment": "c"})
+        return json.dumps({"status": "correct", "summary": "looks fine"})
 
 
 def test_short_answer_invalid_output_falls_back_to_review() -> None:
@@ -55,7 +60,7 @@ def test_short_answer_invalid_output_falls_back_to_review() -> None:
     r = grade_short(m, RetrievedContext(key=SHORT, method="filter"), StudentAnswer(question_no=31, text="x"),
                     load_settings())
     assert m.calls == 3  # first try + 2 retries
-    assert r.needs_review and r.marks_awarded == 0
+    assert r.needs_review and r.marks_awarded == 0 and r.summary.startswith("NOT GRADED")
 
 
 def test_grade_question_dispatch_and_overall() -> None:

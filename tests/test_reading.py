@@ -99,7 +99,7 @@ def test_read_sample_sheet() -> None:
     s = load_settings()
     pages = prepare_sheet(SAMPLE, s.preprocess, s.pdf.max_side)
     assert len(pages) == 4 and pages[3].is_blank
-    answers = read_sheet(pages, get_model(s), CvLineDetector(), s, sheet_name="Student_1")
+    answers = read_sheet(pages, get_model(s), CvLineDetector(), s, sheet_name="Student_1").answers
     assert answers[1].text == "D" and answers[1].page == 0
     assert answers[26].page == 1 and answers[35].page == 2
     assert all(a.box is not None for a in answers.values())

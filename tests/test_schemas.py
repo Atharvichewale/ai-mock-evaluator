@@ -27,9 +27,14 @@ def test_grade_output_inconsistent_raises(status: str, marks: float) -> None:
         g.validate_against(2.0)
 
 
-def test_grade_output_rejects_bad_status() -> None:
+def test_grade_output_is_forgiving_but_needs_marks() -> None:
+    g = GradeOutput.model_validate({"status": "excellent", "marks_awarded": "1.3/2"})
+    assert g.status is None
+    n = g.normalise(2.0)  # clamp, round to 0.5, derive status, fill text
+    assert (n.marks_awarded, n.status) == (1.5, "partially correct") and n.summary
+    assert GradeOutput(marks_awarded=7).normalise(2).status == "correct"
     with pytest.raises(ValidationError):
-        GradeOutput(status="excellent", marks_awarded=2, summary="s", teacher_comment="c")
+        GradeOutput.model_validate({"status": "correct"})  # no marks -> invalid -> retried
 
 
 def test_bbox_order() -> None:

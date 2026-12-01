@@ -66,7 +66,8 @@ class OcrConfig(BaseModel):
     lang: str = "en"
     orientation_classifier: bool = True
     det_model: str | None = "PP-OCRv5_mobile_det"  # None = PaddleOCR default (server, slower)
-    rec_model: str | None = None                    # None = en_PP-OCRv5_mobile_rec for English  # PaddleOCR page-orientation model (0/90/180/270) in real mode
+    rec_model: str | None = None                    # None = en_PP-OCRv5_mobile_rec for English
+    whiten_above: int | None = 215                  # grey level above which pixels are set to white before OCR  # PaddleOCR page-orientation model (0/90/180/270) in real mode
 
 
 class FallbackConfig(BaseModel):
@@ -83,6 +84,7 @@ class ModelProfile(BaseModel):
     device_map: str = "cuda:0"
     max_memory: dict[str, str] | None = None
     load_in_4bit: bool = False
+    devices: list[str] | None = None  # one replica per device, e.g. ["cuda:0", "cuda:1"] (parallel calls)
 
 
 class ModelConfig(BaseModel):
@@ -91,10 +93,23 @@ class ModelConfig(BaseModel):
 
 
 class GenerationConfig(BaseModel):
-    max_image_pixels: int = 2_000_000
-    transcribe_max_new_tokens: int = 1536
-    grade_max_new_tokens: int = 512
+    max_image_pixels: int = 3_900_000       # a full 1655x2339 page is NOT downscaled
+    transcribe_max_new_tokens: int = 1024
+    grade_max_new_tokens: int = 300         # single-question grading (fallback)
+    grade_tokens_per_item: int = 110        # batch grading budget per answer
+    grade_batch_size: int = 8               # short answers per grading call
+    overall_max_new_tokens: int = 160
     max_retries: int = 2
+
+
+class McqConfig(BaseModel):
+    """Dedicated multiple-choice reading (see src/mcq.py)."""
+
+    enabled: bool = True
+    strategy: Literal["priority", "vote"] = "priority"  # priority: first source with a letter wins
+    sources: list[str] = Field(default_factory=lambda: ["crop", "page", "ocr"])  # priority order / vote tie-break
+    max_new_tokens: int = 220
+    tile_height: int = 900
 
 
 class AppConfig(BaseModel):
@@ -115,6 +130,7 @@ class Settings(BaseModel):
     fallback: FallbackConfig = Field(default_factory=FallbackConfig)
     model: ModelConfig = Field(default_factory=ModelConfig)
     generation: GenerationConfig = Field(default_factory=GenerationConfig)
+    mcq: McqConfig = Field(default_factory=McqConfig)
     app: AppConfig = Field(default_factory=AppConfig)
 
     @property
