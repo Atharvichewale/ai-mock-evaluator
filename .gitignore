@@ -34,3 +34,6 @@ __pycache__/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Local brief (not part of the code)
+AI Mock Test Evaluation.pdf
