@@ -97,13 +97,12 @@ class ModelConfig(BaseModel):
 
 class GenerationConfig(BaseModel):
     page_max_pixels: int = 1_400_000        # full page sent to the VLM (3.9 MP caused CUDA OOM on a T4)
-    mcq_max_pixels: int = 2_000_000         # cropped MCQ tiles: small region, so letters stay large
     oom_retry_scale: float = 0.6            # on CUDA OOM: retry once with images at 60% of the pixels
     transcribe_max_new_tokens: int = 1024
     grade_max_new_tokens: int = 300         # single-question grading (fallback)
-    grade_tokens_per_item: int = 110        # batch grading budget per answer
-    grade_batch_size: int = 8               # short answers per grading call
-    overall_max_new_tokens: int = 160
+    grade_tokens_per_item: int = 90         # batch grading budget per answer (replies are <= 12-word fields)
+    grade_batch_size: int = 16              # short answers per grading call (a 15-question exam = 1 call)
+    overall_max_new_tokens: int = 120
     max_retries: int = 2
 
 
@@ -112,9 +111,7 @@ class McqConfig(BaseModel):
 
     enabled: bool = True
     strategy: Literal["priority", "vote"] = "vote"  # vote = majority; ties -> first source in `sources`
-    sources: list[str] = Field(default_factory=lambda: ["ocr", "page"])  # "crop" disabled: 0% + CUDA crash (run #3)
-    max_new_tokens: int = 220
-    tile_height: int = 900
+    sources: list[str] = Field(default_factory=lambda: ["ocr", "page"])  # vote; ties -> first listed
 
 
 class AppConfig(BaseModel):

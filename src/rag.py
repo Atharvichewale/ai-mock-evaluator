@@ -209,7 +209,7 @@ class AnswerKeyStore:
         self.collection.upsert(
             ids=[f"q{k.question_no}" for k in keys],
             documents=docs,
-            embeddings=self.embedder.embed_documents(docs),
+            embeddings=self.embedder.embed_documents([k.embedding_text() for k in keys]),
             metadatas=[{"question_no": k.question_no, "max_marks": k.max_marks, "qtype": k.qtype,
                         "key_json": k.model_dump_json()} for k in keys],
         )

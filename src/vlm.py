@@ -32,6 +32,7 @@ log = logging.getLogger(__name__)
 
 T = TypeVar("T", bound=BaseModel)
 MOCK_DATA = Path(__file__).parent / "mock_data" / "sample_transcriptions.json"
+SAMPLES_DIR = Path(__file__).resolve().parent.parent / "data" / "samples"
 
 
 class InvalidModelOutput(RuntimeError):
@@ -213,8 +214,6 @@ class MockVLM:
             payload = mock_grade(meta)
         elif task == "grade_batch":
             payload = {"results": [{"question_no": it["question_no"], **(mock_grade(it))} for it in meta.get("items", [])]}
-        elif task == "read_mcq":
-            payload = {"answers": self._read_mcq(meta)}
         elif task == "overall":
             payload = mock_overall(meta)
         elif task == "teacher_marks":  # reading marks off a corrected sheet (benchmark fallback)
@@ -227,15 +226,6 @@ class MockVLM:
         # Wrap in a code fence like real chat models often do (exercises JSON extraction).
         return "```json\n" + json.dumps(payload, ensure_ascii=False) + "\n```"
 
-    def _read_mcq(self, meta: dict[str, Any]) -> dict[str, str]:
-        """Fake MCQ-crop reading: the letters of the page transcription (tile 0 answers all)."""
-        if meta.get("tile", 0) != 0:
-            return {}
-        numbers = set(meta.get("numbers") or [])
-        answers = self._transcribe({**meta, "task": "transcribe"})
-        return {str(a["question_no"]): a["answer"].strip()[:1].upper() for a in answers
-                if a.get("question_no") in numbers and a.get("answer")}
-
     def _transcribe(self, meta: dict[str, Any]) -> list[dict[str, Any]]:
         """Fake transcription, in priority order:
         1) a sidecar file `<sheet file>.mock.json` ({"<page>": [answers]}) next to the uploaded file,
@@ -244,8 +234,11 @@ class MockVLM:
         """
         sheet, page = str(meta.get("sheet", "")), int(meta.get("page", 0))
         source = meta.get("source")
-        if source and (side := Path(str(source) + ".mock.json")).exists():
-            return json.loads(side.read_text(encoding="utf-8")).get(str(page), [])
+        if source:
+            # next to the file, or (uploads are copied to a temp dir by Gradio) by name in data/samples/
+            for side in (Path(str(source) + ".mock.json"), SAMPLES_DIR / (Path(str(source)).name + ".mock.json")):
+                if side.exists():
+                    return json.loads(side.read_text(encoding="utf-8")).get(str(page), [])
         if sheet in self.fixtures:
             return self.fixtures[sheet].get(str(page), [])
         if meta.get("custom"):
@@ -369,7 +362,7 @@ def _load_model(profile_json: str, image_cap: int, oom_retry_scale: float, paral
 def get_model(settings: Settings) -> VisionLanguageModel:
     """Return the (cached) model for the active profile."""
     g = settings.generation
-    return _load_model(settings.active_profile.model_dump_json(), max(g.page_max_pixels, g.mcq_max_pixels),
+    return _load_model(settings.active_profile.model_dump_json(), g.page_max_pixels,
                        g.oom_retry_scale, settings.model.parallel)
 
 

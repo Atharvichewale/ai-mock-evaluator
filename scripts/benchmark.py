@@ -40,7 +40,7 @@ from src.vlm import is_cuda_fatal  # noqa: E402
 log = logging.getLogger("benchmark")
 
 TEACHER_KEY_OVERRIDES = {1: "D"}  # the teacher accepted D for Q1 (see README "Dataset notes")
-MCQ_SOURCES = ("page", "crop", "ocr", "final")
+MCQ_SOURCES = ("page", "ocr", "final")
 
 
 def natural_key(name: str) -> tuple:
@@ -221,6 +221,7 @@ def summarise(df: pd.DataFrame, sheets: pd.DataFrame, settings: Settings, args: 
         ("Sheet total: within ±1 mark", pct(sheets["total_abs_err"].dropna() <= 1)),
         ("Sheet total: within ±3 marks", pct(sheets["total_abs_err"].dropna() <= 3)),
         ("Average seconds per sheet", num(sheets["seconds"], "{:.1f}")),
+        *[(f"  of which {c[2:]} (s)", num(sheets[c], "{:.1f}")) for c in sheets.columns if c.startswith("s_")],
         ("Questions flagged for review", f"{int(df['needs_review'].sum())}"),
     ]
     lines = [
@@ -256,7 +257,7 @@ def summarise(df: pd.DataFrame, sheets: pd.DataFrame, settings: Settings, args: 
 
 
 def add_mcq_sources(rows: list[dict], trace: dict) -> None:
-    """Add per-source MCQ readings (page / crop / ocr / final) from the pipeline trace to the rows."""
+    """Add per-source MCQ readings (page / ocr / final) from the pipeline trace to the rows."""
     mcq = trace.get("mcq") or {}
     for row in rows:
         if row["qtype"] == "mcq":
@@ -410,7 +411,8 @@ def main() -> None:
         t_total = float(lab["total"]) if lab is not None and str(lab.get("total", "")).strip() else float("nan")
         sheet_rows.append({"sheet": sheet, "pred_total": report.total_awarded, "pending": report.pending_review,
                            "teacher_total": t_total, "total_abs_err": abs(report.total_awarded - t_total),
-                           "seconds": report.seconds})
+                           "seconds": report.seconds,
+                           **{f"s_{k}": v for k, v in report.stage_seconds.items()}})
         elapsed = time.perf_counter() - t_start
         per = elapsed / i
         log.info("[%d/%d] %s: %.1f vs teacher %s | %.1fs/sheet, ETA %.1f min",

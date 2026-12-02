@@ -94,26 +94,19 @@ model:
 generation:
   page_max_pixels: 1400000    # full page sent to the VLM. 3.9 MP caused CUDA OOM on a T4: Qwen3-VL's vision
                               # encoder attends over all 16x16 patches (~15k at 3.9 MP) and the T4 has no flash attention
-  mcq_max_pixels: 2000000     # cropped MCQ tiles (higher detail where it matters)
   oom_retry_scale: 0.6        # on CUDA OOM, retry once with images at 60% of the pixels
   transcribe_max_new_tokens: 1024
   grade_max_new_tokens: 300   # single-question grading (fallback path)
-  grade_tokens_per_item: 110  # batch grading: output budget per answer
-  grade_batch_size: 8         # short answers graded per model call
-  overall_max_new_tokens: 160
+  grade_tokens_per_item: 90   # batch grading: output budget per answer (summary/comment <= 12 words)
+  grade_batch_size: 16        # short answers graded per model call (15 written answers = ONE call)
+  overall_max_new_tokens: 120
   max_retries: 2              # extra attempts when JSON is invalid
 
 mcq:                          # dedicated multiple-choice reading (src/mcq.py)
   enabled: true
   strategy: vote              # vote = majority across sources; ties -> first source listed
-  sources: [ocr, page]        # run #3: ocr 92.5%, final 95%. "crop" (VLM on the MCQ block) is DISABLED:
-                              # it scored 0% and the CUDA illegal-memory-access crash started there.
-                              # Add it back to the list to re-enable.
-                              # crop = VLM on the MCQ block at full resolution (dedicated prompt)
-                              # page = full-page transcription (the old behaviour)
-                              # ocr  = PaddleOCR lines (CPU; ~45-60% alone on this handwriting -> last resort)
-  max_new_tokens: 220
-  tile_height: 900            # MCQ block is cut into tiles of this height (px) so letters stay large
+  sources: [ocr, page]        # ocr = PaddleOCR "number letter" lines (run #3: 92.5%), page = full-page VLM transcription.
+                              # Run #3 final vote: 95%. (A VLM "crop" reader scored 0% and was removed.)
 
 app:
   share: true

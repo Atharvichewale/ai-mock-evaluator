@@ -1,4 +1,9 @@
-"""Gradio web app: upload an answer sheet -> grades, feedback and annotated pages.
+"""Gradio web app: answer images + test context -> grades, feedback and annotated pages.
+
+Flow: upload the student's answer sheet (images / PDF) and give the test context (questions,
+answer key / model answer, max marks - typed or uploaded as .txt/.pdf). The context is indexed in a
+temporary vector collection (RAG), every answer is graded against it, and the app returns a summary,
+a teacher comment and the annotated sheet. The built-in Data Science exam is only a demo/benchmark.
 
 Run:
     python app.py              # public share link (config: app.share)
@@ -18,7 +23,7 @@ import gradio as gr
 import pandas as pd
 
 from src.config import get_settings, setup_logging
-from src.custom_key import CustomKeyError, build_custom_keys
+from src.custom_key import CustomKeyError, build_custom_keys, read_context_file, split_questions_and_key
 from src.pipeline import Evaluator
 from src.preprocess import IMAGE_EXTS
 from src.schemas import NO_KEY_LABEL, SheetReport
@@ -28,9 +33,12 @@ log = logging.getLogger("app")
 
 STATUS_ICON = {"correct": "✅ correct", "partially correct": "🟠 partially correct", "wrong": "❌ wrong",
                "needs review": "⏳ needs review"}
-KEY_SOURCE = {"dataset": "built-in key", "custom": "your key", "model_knowledge": f"⚠️ {NO_KEY_LABEL}"}
-MODE_TEXT = {"dataset": "built-in Data Science exam key", "custom": "your question paper / answer key (temporary RAG collection)",
-             "open": "⚠️ no answer key found – answers graded from the model's own knowledge (lower confidence)"}
+KEY_SOURCE = {"dataset": "built-in demo key", "custom": "your answer key", "model_knowledge": f"⚠️ {NO_KEY_LABEL}"}
+MODE_TEXT = {"dataset": "the built-in demo exam (Data Science dataset)",
+             "custom": "your questions / answer key (indexed for this request, RAG)",
+             "open": "⚠️ no answer key given – answers graded from the model's own knowledge (lower confidence)"}
+SHEET_TYPES = [".pdf", *sorted(IMAGE_EXTS)]
+CONTEXT_TYPES = [".txt", ".md", ".pdf"]
 _evaluator: Evaluator | None = None
 
 
@@ -42,6 +50,7 @@ def get_evaluator() -> Evaluator:
     return _evaluator
 
 
+# ------------------------------------------------------------------ results
 def report_table(report: SheetReport) -> pd.DataFrame:
     rows = [{
         "Q": r.question_no,
@@ -61,34 +70,69 @@ def score_markdown(report: SheetReport) -> str:
     mcq = [q for q in report.questions if q.qtype == "mcq"]
     short = [q for q in report.questions if q.qtype == "short"]
     counts = {k: sum(q.status == k for q in report.questions) for k in STATUS_ICON}
-    return (
-        f"## {report.sheet_name}: **{report.score_text}** ({report.percentage:.0f}%)\n"
-        f"MCQ **{sum(q.marks_awarded for q in mcq):g}/{sum(q.max_marks for q in mcq):g}** · "
-        f"Short answers **{sum(q.marks_awarded for q in short):g}/{sum(q.max_marks for q in short):g}** · "
-        f"✅ {counts['correct']}  🟠 {counts['partially correct']}  ❌ {counts['wrong']}  ⏳ {counts['needs review']} · "
-        f"{report.seconds:.1f}s · model `{report.model_id}`\n\n"
-        f"**Graded against:** {MODE_TEXT[report.key_mode]}"
-        + "".join(f"\n\n⚠️ {w}" for w in report.warnings)
-    )
+    parts = [f"## {report.sheet_name}: **{report.score_text}** ({report.percentage:.0f}%)"]
+    split = []
+    if mcq:
+        split.append(f"MCQ **{sum(q.marks_awarded for q in mcq):g}/{sum(q.max_marks for q in mcq):g}**")
+    if short:
+        split.append(f"Written answers **{sum(q.marks_awarded for q in short):g}/{sum(q.max_marks for q in short):g}**")
+    split.append(f"✅ {counts['correct']}  🟠 {counts['partially correct']}  ❌ {counts['wrong']}  "
+                 f"⏳ {counts['needs review']}")
+    split.append(f"{report.seconds:.1f}s · model `{report.model_id}`")
+    parts.append(" · ".join(split))
+    parts.append(f"**Graded against:** {MODE_TEXT[report.key_mode]}")
+    parts += [f"⚠️ {w}" for w in report.warnings]
+    return "\n\n".join(parts)
 
 
-def evaluate(file_path: str | None, questions: str = "", answer_key: str = "", max_marks: str = "",
-             progress: gr.Progress = gr.Progress()) -> tuple:
-    """Gradio callback."""
-    if not file_path:
-        raise gr.Error("Please upload an answer sheet (PDF or image) or click an example.")
+# ---------------------------------------------------------------- callbacks
+def load_question_file(path: str | None, current_key: str) -> tuple[str, str]:
+    """Fill the Questions box from an uploaded file (and the key box if the file has an 'Answer key:' part)."""
+    if not path:
+        return gr.update(), gr.update()
+    try:
+        questions, key = split_questions_and_key(read_context_file(path))
+    except CustomKeyError as exc:
+        raise gr.Error(str(exc)) from exc
+    if key and current_key.strip():
+        gr.Info("The file also contains an answer key; it replaced the text in the Answer key box.")
+    return questions, (key or gr.update())
+
+
+def load_key_file(path: str | None) -> str:
+    if not path:
+        return gr.update()
+    try:
+        return read_context_file(path)
+    except CustomKeyError as exc:
+        raise gr.Error(str(exc)) from exc
+
+
+def evaluate(files: list[str] | str | None, questions: str = "", answer_key: str = "", max_marks: str = "",
+             use_demo: bool = False, progress: gr.Progress = gr.Progress()) -> tuple:
+    """Gradio callback: grade the uploaded sheet against the given context."""
+    paths = [files] if isinstance(files, str) else list(files or [])
+    if not paths:
+        raise gr.Error("Upload the student's answer sheet (one or more images, or a PDF) first.")
     progress(0.05, desc="Loading models")
     ev = get_evaluator()
-    try:
-        custom = build_custom_keys(questions, answer_key, max_marks, ev.settings.fallback.default_max_marks)
-        default_marks = float(max_marks) if not custom and max_marks.strip() else None
-    except (CustomKeyError, ValueError) as exc:
-        raise gr.Error(f"Question paper / answer key: {exc}") from exc
-    progress(0.2, desc="Reading and grading (this takes a while on real models)")
+    custom, default_marks = None, None
+    if not use_demo:
+        try:
+            custom = build_custom_keys(questions, answer_key, max_marks,
+                                       ev.settings.fallback.default_max_marks) or None
+            if not custom and max_marks.strip():
+                default_marks = float(max_marks)
+        except (CustomKeyError, ValueError) as exc:
+            raise gr.Error(f"Test context: {exc}") from exc
+        if not custom:
+            gr.Warning(f"No questions / answer key given: answers will be graded from the model's own knowledge "
+                       f"({NO_KEY_LABEL}).")
+    progress(0.2, desc="Reading and grading (about 1-3 minutes per sheet on a T4)")
     out_dir = Path(tempfile.mkdtemp(prefix="evaluation_"))
     try:
-        report = ev.evaluate(file_path, sheet_name=Path(file_path).stem, out_dir=out_dir,
-                             custom_keys=custom or None, default_max_marks=default_marks)
+        report = ev.evaluate(paths, sheet_name=Path(paths[0]).stem, out_dir=out_dir, custom_keys=custom,
+                             default_max_marks=default_marks, mode="dataset" if use_demo else "context")
     except (FileNotFoundError, ValueError) as exc:
         raise gr.Error(str(exc)) from exc
     except CudaFatalError as exc:
@@ -103,40 +147,72 @@ def evaluate(file_path: str | None, questions: str = "", answer_key: str = "", m
     return score_markdown(report), report_table(report), pages, overall, [str(json_path), combined]
 
 
+# ----------------------------------------------------------------------- UI
 def build_ui() -> gr.Blocks:
     s = get_settings()
-    samples = sorted(str(p) for p in s.resolve(s.paths.samples_dir).glob("*.pdf"))
+    samples_dir = s.resolve(s.paths.samples_dir)
+    demo_sheets = sorted(str(p) for p in samples_dir.glob("Student_*.pdf"))
+    photo, paper = samples_dir / "biology_phone_photo.jpg", samples_dir / "biology_question_paper.txt"
     mode = "MOCK mode (fake models)" if s.mock_models else f"model: {s.active_profile.model_id}"
+
     with gr.Blocks(title="AI Mock Test Evaluator", theme=gr.themes.Soft()) as demo:
         gr.Markdown(
             "# 📝 AI Mock Test Evaluator\n"
-            "Upload a handwritten answer sheet (PDF, scan or phone photo) for any subject. Open-source models read the handwriting, "
-            "retrieve the answer key + rubric from a vector database (RAG) and grade every question. "
-            f"<small>({mode})</small>"
-        )
-        with gr.Row():
+            "**1.** Upload the student's handwritten answers · **2.** give the test context (questions, answer key, "
+            "max marks) · **3.** Evaluate. The context is indexed for retrieval (RAG); open-source models read the "
+            "handwriting and grade every answer against it, then return a summary, a teacher comment and the "
+            f"annotated sheet. <small>({mode})</small>")
+        with gr.Row(equal_height=False):
             with gr.Column(scale=1):
-                inp = gr.File(label="Answer sheet: PDF, scan or phone photo",
-                              file_types=[".pdf", *sorted(IMAGE_EXTS)], type="filepath")
-                with gr.Accordion("Your own question paper (optional)", open=False):
-                    gr.Markdown("Leave empty for the built-in Data Science exam. For any other test, paste the "
-                                "questions and the answer key (numbered `1.`, `2.` …). Without a key, answers are "
-                                f"graded from the model's own knowledge and marked *{NO_KEY_LABEL}*.")
-                    q_in = gr.Textbox(label="Question(s)", lines=4,
-                                      placeholder="1. What is photosynthesis?\n2. State Newton's second law.")
-                    k_in = gr.Textbox(label="Answer key / model answer", lines=4,
-                                      placeholder="1. Plants make glucose from CO2 and water using sunlight...\n2. F = ma ...")
-                    m_in = gr.Textbox(label="Max marks", placeholder="5   or   2, 5   or   1: 2, 2: 5")
-                run = gr.Button("Evaluate", variant="primary")
-                if samples:
-                    gr.Examples(examples=[[p] for p in samples], inputs=inp, label="Example sheets")
-                downloads = gr.File(label="Download: JSON report + annotated image", file_count="multiple")
+                sheet_in = gr.File(label="1. Answer sheet: images (one per page) or a PDF", file_count="multiple",
+                                   file_types=SHEET_TYPES, type="filepath")
+                gr.Markdown("Phone photos are fine: they are flattened, de-shadowed and rotated automatically. "
+                            "Several images = the pages of one sheet, in upload order.")
+            with gr.Column(scale=1):
+                q_in = gr.Textbox(label="2a. Questions", lines=5,
+                                  placeholder="1. What is photosynthesis?\n2. Which gas do plants absorb? "
+                                              "A. O2  B. CO2\n3. Define osmosis.")
+                q_file = gr.File(label="…or upload the question paper (.txt / .pdf)", file_types=CONTEXT_TYPES,
+                                 type="filepath", height=90)
+            with gr.Column(scale=1):
+                k_in = gr.Textbox(label="2b. Answer key / model answer", lines=5,
+                                  placeholder="1. Green plants make glucose from CO2 and water using light...\n"
+                                              "2. B\n3. Movement of water across a membrane ...")
+                k_file = gr.File(label="…or upload the answer key (.txt / .pdf)", file_types=CONTEXT_TYPES,
+                                 type="filepath", height=90)
+                m_in = gr.Textbox(label="2c. Max marks", placeholder="5   or   4, 1, 3   or   1: 4, 2: 1")
+        run = gr.Button("3. Evaluate", variant="primary", size="lg")
+
+        with gr.Accordion("Examples and the built-in demo exam", open=False):
+            use_demo = gr.Checkbox(label="Use the built-in demo exam (Data Science dataset, 35 questions) instead of "
+                                         "the context above", value=False)
+            with gr.Row():
+                ex_custom = gr.Button("Example: biology photo + question paper", size="sm")
+                demo_buttons = [gr.Button(f"Demo exam: {Path(p).stem}", size="sm") for p in demo_sheets]
+
+        with gr.Row():
             with gr.Column(scale=2):
                 score = gr.Markdown()
                 overall = gr.Markdown()
+            with gr.Column(scale=1):
+                downloads = gr.File(label="Download: JSON report + annotated image", file_count="multiple")
         gallery = gr.Gallery(label="Annotated sheet", columns=2, height="auto", object_fit="contain")
         table = gr.Dataframe(label="Per-question results", wrap=True, interactive=False)
-        run.click(evaluate, inputs=[inp, q_in, k_in, m_in], outputs=[score, table, gallery, overall, downloads])
+
+        # events
+        q_file.upload(load_question_file, inputs=[q_file, k_in], outputs=[q_in, k_in])
+        k_file.upload(load_key_file, inputs=k_file, outputs=k_in)
+        run.click(evaluate, inputs=[sheet_in, q_in, k_in, m_in, use_demo],
+                  outputs=[score, table, gallery, overall, downloads])
+
+        def fill_custom_example() -> tuple:
+            questions, key = split_questions_and_key(read_context_file(paper))
+            return [str(photo)], questions, key, "4, 1, 3, 2", False
+
+        if photo.exists() and paper.exists():
+            ex_custom.click(fill_custom_example, outputs=[sheet_in, q_in, k_in, m_in, use_demo])
+        for btn, sheet in zip(demo_buttons, demo_sheets):
+            btn.click(lambda p=sheet: ([p], "", "", "", True), outputs=[sheet_in, q_in, k_in, m_in, use_demo])
     return demo
 
 

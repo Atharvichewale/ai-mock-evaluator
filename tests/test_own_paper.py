@@ -147,3 +147,24 @@ def test_phone_photo_full_pipeline(evaluator: Evaluator, tmp_path: Path) -> None
     q = report.questions[0]
     assert q.question_no == 1 and q.max_marks == 5 and q.low_confidence  # single unnumbered answer -> Q1
     assert len(report.annotated_images) == 2 and all(Path(p).exists() for p in report.annotated_images)
+
+
+# ------------------------------------------------------------ app flow (context mode)
+def test_context_mode_never_uses_the_builtin_exam(evaluator: Evaluator, tmp_path: Path) -> None:
+    """The app grades against the teacher's context only: a dataset sheet without a key is 'open'."""
+    report = evaluator.evaluate("data/samples/Student_1.pdf", out_dir=tmp_path / "ctx", mode="context")
+    assert report.key_mode == "open" and all(q.key_source == "model_knowledge" for q in report.questions)
+    demo = evaluator.evaluate("data/samples/Student_1.pdf", out_dir=tmp_path / "demo", mode="dataset")
+    assert demo.key_mode == "dataset" and len(demo.questions) == 35
+
+
+def test_several_images_are_one_sheet(evaluator: Evaluator, tmp_path: Path) -> None:
+    from src.preprocess import load_pages
+
+    files = []
+    for i, page in enumerate(load_pages("data/samples/Student_1.pdf")[:3]):
+        files.append(tmp_path / f"page{i + 1}.png")
+        page.save(files[-1])
+    report = evaluator.evaluate(files, sheet_name="Student_1", out_dir=tmp_path / "multi", mode="dataset")
+    assert {q.page for q in report.questions if q.page is not None} == {0, 1, 2}
+    assert len(report.annotated_images) == 4  # 3 pages + combined image

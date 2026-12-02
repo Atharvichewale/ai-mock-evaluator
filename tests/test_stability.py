@@ -34,7 +34,7 @@ def test_fatal_cuda_error_kills_model_and_fails_fast() -> None:
 
     vlm = _vlm(1, run)
     with pytest.raises(CudaFatalError, match="illegal memory access"):
-        vlm.generate("p", images=[Image.new("RGB", (100, 100))], meta={"task": "read_mcq", "page": 0})
+        vlm.generate("p", images=[Image.new("RGB", (100, 100))], meta={"task": "transcribe", "page": 0})
     assert vlm.dead and len(calls) == 1
     with pytest.raises(CudaFatalError, match="Restart the Kaggle session"):
         vlm.generate("p")                      # second call never reaches the GPU
@@ -82,7 +82,7 @@ def test_default_is_one_replica_and_no_threads() -> None:
     assert s.active_profile.devices is None and s.active_profile.device_map == "cuda:0"
     s.model.parallel = True
     assert s.active_profile.devices == ["cuda:0", "cuda:1"]
-    assert "crop" not in load_settings().mcq.sources   # MCQ crop reader disabled by default
+    assert load_settings().mcq.sources == ["ocr", "page"]
 
 
 class _ThreadRecorder(MockVLM):

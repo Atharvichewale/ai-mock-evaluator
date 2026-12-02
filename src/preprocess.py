@@ -263,11 +263,17 @@ def preprocess_page(img: Image.Image, cfg: PreprocessConfig, index: int = 0,
     )
 
 
-def prepare_sheet(path: str | Path, cfg: PreprocessConfig, max_side: int = 2339,
+def prepare_sheet(path: str | Path | list[str] | list[Path], cfg: PreprocessConfig, max_side: int = 2339,
                   orientation_fn: OrientationFn | None = None) -> list[PreparedPage]:
-    """Load and preprocess every page of an answer sheet (PDF or single image)."""
-    pages = [preprocess_page(p, cfg, i, orientation_fn) for i, p in enumerate(load_pages(path, max_side))]
+    """Load and preprocess every page of an answer sheet.
+
+    `path` is one PDF/image, or a list of files that are the pages of ONE sheet (e.g. several phone
+    photos, or a PDF followed by an extra photo), in that order.
+    """
+    paths = [Path(p) for p in (path if isinstance(path, (list, tuple)) else [path])]
+    raw = [img for p in paths for img in load_pages(p, max_side)]
+    pages = [preprocess_page(p, cfg, i, orientation_fn) for i, p in enumerate(raw)]
     log.info("Prepared %d page(s) from %s (%d blank, %d flattened, %d de-shadowed, %d rotated)",
-             len(pages), Path(path).name, sum(p.is_blank for p in pages), sum(p.warped for p in pages),
+             len(pages), ", ".join(p.name for p in paths), sum(p.is_blank for p in pages), sum(p.warped for p in pages),
              sum(p.shadow_removed for p in pages), sum(p.rotated != 0 for p in pages))
     return pages

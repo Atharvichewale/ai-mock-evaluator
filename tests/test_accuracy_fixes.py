@@ -45,9 +45,10 @@ def test_ocr_mcq_ignores_pages_without_mcq_block() -> None:
 
 
 def test_combine_vote_and_priority() -> None:
-    sources = {"crop": {1: "B", 2: "C", 3: "A"}, "ocr": {1: "D", 2: "D", 4: "C"}, "page": {1: "D", 2: "C"}}
-    final = combine(sources, [1, 2, 3, 4, 5], priority=("crop", "ocr", "page"))
-    assert final == {1: "D", 2: "C", 3: "A", 4: "C"}  # 1: 2 votes beat crop; 3/4: single source; 5: nothing
+    sources = {"ocr": {1: "D", 2: "D", 4: "C"}, "page": {1: "D", 2: "C", 3: "A"}}
+    assert combine(sources, [1, 2, 3, 4, 5], priority=("ocr", "page")) == {1: "D", 2: "D", 3: "A", 4: "C"}
+    # 1: agree; 2: tie -> ocr (first); 3/4: single source; 5: nothing
+    assert combine(sources, [2], priority=("page", "ocr"), strategy="priority") == {2: "C"}
 
 
 @pytest.mark.parametrize(("text", "letter"), [("6BC", "C"), ("1, B", "B"), ("D", "D"), ("Data", None)])
@@ -150,10 +151,10 @@ def test_benchmark_debug_files(tmp_path: Path) -> None:
 
     rows = [{"question_no": 1, "qtype": "mcq", "teacher_answer": "D", "pred_answer": "B"},
             {"question_no": 21, "qtype": "short", "teacher_marks": 2, "pred_marks": 1}]
-    trace = {"mcq": {"page": {"1": "B"}, "crop": {"1": "D"}, "ocr": {}, "final": {"1": "D"}}}
+    trace = {"mcq": {"page": {"1": "B"}, "ocr": {"1": "D"}, "final": {"1": "D"}}}
     add_mcq_sources(rows, trace)
     assert rows[0]["read_page"] == "B" and rows[0]["read_final"] == "D" and "read_page" not in rows[1]
     save_debug(tmp_path, "Student_X", rows, trace)
     csv = pd.read_csv(tmp_path / "debug" / "Student_X_compare.csv")
-    assert list(csv["read_crop"].fillna(""))[:1] == ["D"]
-    assert json.loads((tmp_path / "debug" / "Student_X.json").read_text(encoding="utf-8"))["trace"]["mcq"]["crop"]
+    assert list(csv["read_ocr"].fillna(""))[:1] == ["D"] and "read_crop" not in csv.columns
+    assert json.loads((tmp_path / "debug" / "Student_X.json").read_text(encoding="utf-8"))["trace"]["mcq"]["ocr"]

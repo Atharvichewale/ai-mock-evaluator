@@ -33,8 +33,19 @@ class QuestionKey(BaseModel):
     rubric: str
     max_marks: float = Field(gt=0)
 
+    def embedding_text(self) -> str:
+        """What identifies this question for retrieval: question, options, key and its OWN marking note.
+
+        The generic marking scheme shared by every question is left out: it is the same text in every
+        chunk and would only blur the differences between questions.
+        """
+        opts = " ".join(f"{k}. {v}" for k, v in self.options.items())
+        specific = self.rubric.split("Question-specific:", 1)[1].strip() if "Question-specific:" in self.rubric else ""
+        return " ".join(x for x in (f"Question {self.question_no}: {self.question}", opts,
+                                    f"Answer key: {self.answer_key}", specific) if x)
+
     def to_document(self) -> str:
-        """Text that gets embedded and stored in ChromaDB."""
+        """Full chunk text stored in ChromaDB (question, options, key, full rubric, max marks)."""
         opts = "\n".join(f"{k}. {v}" for k, v in self.options.items())
         parts = [f"Question {self.question_no}: {self.question}"]
         if opts:
@@ -292,6 +303,7 @@ class SheetReport(BaseModel):
     seconds: float = 0.0
     warnings: list[str] = Field(default_factory=list)  # e.g. a page that could not be read (CUDA OOM)
     pending_review: int = 0  # questions not graded automatically (excluded from total_awarded)
+    stage_seconds: dict[str, float] = Field(default_factory=dict)  # reading / grading / overall / annotate
 
     @property
     def percentage(self) -> float:

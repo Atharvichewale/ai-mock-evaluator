@@ -180,7 +180,7 @@ def annotate_sheet(pages: list[PreparedPage], results: list[QuestionResult], out
             footer_note=missing_note if i == 0 else "",
         )
         path = out_dir / f"{sheet_name}_page{page.index + 1}_annotated.png"
-        img.save(path, optimize=True)
+        img.save(path, compress_level=6)  # optimize=True cost ~2 s per page
         paths.append(path)
         images.append(img)
 
@@ -193,7 +193,7 @@ def annotate_sheet(pages: list[PreparedPage], results: list[QuestionResult], out
         combined.paste(im, (0, y))
         y += im.height
     combined_path = out_dir / f"{sheet_name}_annotated.png"
-    combined.save(combined_path, optimize=True)
+    combined.save(combined_path, compress_level=6)
     paths.append(combined_path)
     log.info("Saved %d annotated page(s) + combined image to %s", len(images), out_dir)
     return paths

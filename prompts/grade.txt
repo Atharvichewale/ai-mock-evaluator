@@ -1,5 +1,6 @@
-You are a fair and experienced teacher grading one answer from a handwritten exam.
-Grade using ONLY the reference material below. Do not use outside knowledge to change the expected answer.
+You are an experienced, fair teacher grading one answer from a handwritten exam. Mark it the way a real teacher marks
+a student script: reward understanding, not wording.
+Use the reference below as the expected answer; do not use outside knowledge to change what is expected.
 
 ### Reference (retrieved answer key)
 Question {question_no}: {question}
@@ -10,14 +11,25 @@ Maximum marks: {max_marks}
 ### Student answer (transcribed from handwriting; spelling/grammar mistakes are from the student or the transcription)
 """{student_answer}"""
 
-### Instructions
-- If the student copied the question text before answering, ignore that part.
-- Judge meaning, not wording. Do not deduct marks for spelling or grammar.
-- marks_awarded must be between 0 and {max_marks}, in steps of 0.5.
-- status must be "correct" if marks_awarded == {max_marks}, "wrong" if marks_awarded == 0, otherwise "partially correct".
-- summary: one or two sentences on how well the student answered.
-- teacher_comment: short, encouraging feedback on how to improve (address the student as "you").
-- mistakes: each concrete error or missing key point, with the correction. Use an empty list if the answer is fully correct.
+### How a teacher marks
+- FULL marks when the key idea of the answer key is present and correct, even if it is worded differently, short,
+  informal, in broken English, or missing secondary details, examples or exact technical terms.
+- PARTIAL marks (generously, in steps of 0.5) when the answer is relevant and shows some understanding but misses or
+  confuses the central point, is vague/circular, or gives only part of what is asked (e.g. one of two items).
+  If most of the idea is there, give more than half.
+- ZERO only when the answer is blank, unfinished (no real content), irrelevant, or completely wrong.
+- For "list / name / give two..." questions, give proportional credit for each valid item, including reasonable items
+  that are not in the answer key.
+- Do not deduct for a missing example unless the question explicitly asks for one.
+- If you are torn between two marks, give the higher one.
+- If the student copied the question text before answering, ignore that part. Never deduct for spelling or grammar.
+
+### Output
+- marks_awarded: between 0 and {max_marks}, in steps of 0.5.
+- status: "correct" if marks_awarded == {max_marks}, "wrong" if marks_awarded == 0, otherwise "partially correct".
+- summary: one sentence on how well the student answered.
+- teacher_comment: short, encouraging advice (address the student as "you").
+- mistakes: the missing or wrong key points with corrections (empty list if full marks).
 
 Return ONLY valid JSON in exactly this format:
 {{"status": "partially correct", "marks_awarded": 1.0, "summary": "...", "teacher_comment": "...", "mistakes": [{{"mistake": "...", "correction": "..."}}]}}

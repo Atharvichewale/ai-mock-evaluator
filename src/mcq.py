@@ -1,15 +1,14 @@
 """Dedicated multiple-choice (MCQ) reading.
 
 Full-page transcription was weak on MCQ lists (long columns of "n. X": the VLM easily shifts a
-row or misreads a letter at page resolution). Three independent readings are combined:
+row or misreads a letter at page resolution). Two independent readings are combined:
 
-1. `page`: the letters from the full-page transcription (what was used before),
-2. `crop`: the MCQ block cropped at full resolution and read by the VLM with a dedicated prompt
-   that only asks for "question number -> letter",
-3. `ocr`:  PaddleOCR line texts parsed as "number letter", numbered by line order.
+1. `ocr`:  PaddleOCR line texts parsed as "number letter", numbered by line order (run #3: 92.5%),
+2. `page`: the letters from the full-page VLM transcription.
 
-`combine` uses a priority order (crop > page > ocr, lower ones only fill gaps) or a majority vote,
-set in config.yaml -> mcq. `benchmark.py --mcq-only` reports every source so this can be tuned.
+`combine` takes a majority vote (ties: first source in config.yaml -> mcq.sources, i.e. ocr) or a
+priority order. `benchmark.py --mcq-only` reports every source. (A third reader that sent a crop of
+the MCQ block to the VLM scored 0% and coincided with a CUDA crash in run #3; it was removed.)
 """
 
 from __future__ import annotations
@@ -17,13 +16,8 @@ from __future__ import annotations
 import logging
 import re
 from collections import Counter
-from typing import Any
 
-from PIL import Image
-
-from src.config import Settings
-from src.schemas import BBox, OcrLine, StudentAnswer
-from src.vlm import VisionLanguageModel, extract_json, fit_image, load_prompt
+from src.schemas import OcrLine, StudentAnswer
 
 log = logging.getLogger(__name__)
 
@@ -107,61 +101,9 @@ def ocr_mcq_letters(lines: list[OcrLine], mcq_numbers: list[int]) -> dict[int, s
     return out
 
 
-# ----------------------------------------------------------------- VLM crop
-def mcq_region(boxes: list[BBox], page_size: tuple[int, int], margin: int = 40) -> tuple[int, int, int, int]:
-    """Bounding box (left, top, right, bottom) around the located MCQ answers, with a margin."""
-    w, h = page_size
-    x1 = max(b.x1 for b in boxes)
-    return (0, max(0, min(b.y0 for b in boxes) - margin), min(w, x1 + 3 * margin), min(h, max(b.y1 for b in boxes) + margin))
-
-
-def crop_tiles(image: Image.Image, region: tuple[int, int, int, int], max_rows_px: int = 900) -> list[Image.Image]:
-    """Crop the MCQ region; split tall regions into overlapping tiles so each stays sharp."""
-    left, top, right, bottom = region
-    tiles, y = [], top
-    while y < bottom:
-        y2 = min(bottom, y + max_rows_px)
-        tiles.append(image.crop((left, y, right, y2)))
-        if y2 >= bottom:
-            break
-        y = y2 - 80  # overlap so no line is cut in half
-    return tiles
-
-
-def vlm_mcq_letters(model: VisionLanguageModel, tiles: list[Image.Image], mcq_numbers: list[int],
-                    settings: Settings, sheet: str = "", page: int = 0,
-                    trace: list[dict[str, Any]] | None = None) -> dict[int, str]:
-    """Ask the VLM for 'question number -> letter' on each crop tile and merge the results."""
-    prompt = load_prompt(settings, "read_mcq").format(first=min(mcq_numbers), last=max(mcq_numbers))
-    valid = set(mcq_numbers)
-    out: dict[int, str] = {}
-    for i, tile in enumerate(tiles):
-        raw = model.generate(prompt, images=[fit_image(tile, settings.generation.mcq_max_pixels)],
-                             max_new_tokens=settings.mcq.max_new_tokens,
-                             meta={"task": "read_mcq", "sheet": sheet, "page": page, "tile": i,
-                                   "numbers": sorted(valid), "n_tiles": len(tiles)})
-        if trace is not None:
-            trace.append({"task": "read_mcq", "page": page, "tile": i, "raw": raw[:2000]})
-        try:
-            data = extract_json(raw)
-            items = data.get("answers", data) if isinstance(data, dict) else {}
-        except ValueError as exc:
-            log.warning("MCQ crop tile %d: unreadable output (%s): %r", i, exc, raw[:300])
-            continue
-        for k, v in items.items():
-            try:
-                q = int(str(k).strip().rstrip("."))
-            except ValueError:
-                continue
-            letter = str(v or "").strip().upper()[:1]
-            if q in valid and letter in {"A", "B", "C", "D"}:
-                out.setdefault(q, letter)
-    return out
-
-
 # ----------------------------------------------------------------- combine
 def combine(sources: dict[str, dict[int, str]], mcq_numbers: list[int],
-            priority: tuple[str, ...] = ("crop", "page", "ocr"), strategy: str = "vote") -> dict[int, str]:
+            priority: tuple[str, ...] = ("ocr", "page"), strategy: str = "vote") -> dict[int, str]:
     """Combine the readings per question.
 
     strategy="priority": the first source in `priority` that read a letter wins (others fill gaps).

@@ -13,6 +13,7 @@ An answer that is a single letter A-D is treated as a multiple-choice key (exact
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
 from src.schemas import QuestionKey
 
@@ -110,3 +111,48 @@ def build_custom_keys(questions: str, answers: str, max_marks: str, default_mark
             keys.append(QuestionKey(question_no=n, qtype="short", question=question, answer_key=answer,
                                     rubric=CUSTOM_RUBRIC, max_marks=marks.get(n, default_marks)))
     return keys
+
+
+# ------------------------------------------------------------- uploaded files
+ANSWER_HEADING_RE = re.compile(r"^\s*(answer\s*key|answers|model\s*answers?|marking\s*scheme)\s*:?\s*$",
+                               re.IGNORECASE | re.MULTILINE)
+QUESTION_HEADING_RE = re.compile(r"^\s*(questions?|question\s*paper)\s*:?\s*$", re.IGNORECASE | re.MULTILINE)
+
+
+def read_context_file(path: str | Path) -> str:
+    """Text of an uploaded question paper / answer key (.txt, .md or a PDF with a text layer).
+
+    Raises:
+        CustomKeyError: unsupported type, or a scanned PDF without text (user-facing message).
+    """
+    p = Path(path)
+    suffix = p.suffix.lower()
+    if suffix in {".txt", ".md", ".text"}:
+        raw = p.read_bytes()
+        for enc in ("utf-8-sig", "cp1252", "latin-1"):
+            try:
+                return raw.decode(enc).strip()
+            except UnicodeDecodeError:
+                continue
+    if suffix == ".pdf":
+        import pymupdf
+
+        with pymupdf.open(p) as doc:
+            text = "\n".join(page.get_text() for page in doc).strip()
+        if not text:
+            raise CustomKeyError(f"{p.name} has no text layer (it looks like a scan). Paste the text into the box, "
+                                 "or upload a .txt / a PDF exported from Word or Google Docs.")
+        return text
+    raise CustomKeyError(f"Unsupported file '{p.name}'. Upload a .txt or .pdf file.")
+
+
+def split_questions_and_key(text: str) -> tuple[str, str]:
+    """Split one document that contains both the questions and an 'Answer key:' section.
+
+    Returns (questions, answer_key); answer_key is "" when there is no such heading.
+    """
+    m = ANSWER_HEADING_RE.search(text)
+    if not m:
+        return text.strip(), ""
+    questions = QUESTION_HEADING_RE.sub("", text[: m.start()], count=1).strip()
+    return questions, text[m.end():].strip()

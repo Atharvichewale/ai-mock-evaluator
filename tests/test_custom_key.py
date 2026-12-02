@@ -37,3 +37,36 @@ def test_build_custom_keys_errors() -> None:
     with pytest.raises(CustomKeyError, match="not in the questions"):
         build_custom_keys("1. Q", "1. A", "1: 2, 7: 3", default_marks=5)
     assert build_custom_keys("", "", "", default_marks=5) == []
+
+
+# ------------------------------------------------------- uploaded context files
+def test_read_and_split_question_paper_file() -> None:
+    from pathlib import Path
+
+    from src.custom_key import read_context_file, split_questions_and_key
+
+    text = read_context_file(Path("data/samples/biology_question_paper.txt"))
+    q, k = split_questions_and_key(text)
+    assert q.startswith("1. What is photosynthesis?") and "Answer key" not in q
+    assert k.startswith("1. The process") and "\n2. B" in k
+    assert split_questions_and_key("1. Only questions here") == ("1. Only questions here", "")
+
+
+def test_read_context_pdf(tmp_path) -> None:  # noqa: ANN001
+    import pymupdf
+
+    from src.custom_key import read_context_file
+
+    doc = pymupdf.open()
+    doc.new_page().insert_text((72, 72), "1. What is osmosis?\n2. Define diffusion.")
+    doc.save(tmp_path / "paper.pdf")
+    assert "What is osmosis?" in read_context_file(tmp_path / "paper.pdf")
+
+    blank = pymupdf.open()
+    blank.new_page()  # a scan has no text layer
+    blank.save(tmp_path / "scan.pdf")
+    with pytest.raises(CustomKeyError, match="no text layer"):
+        read_context_file(tmp_path / "scan.pdf")
+    (tmp_path / "x.docx").write_text("x")
+    with pytest.raises(CustomKeyError, match="Unsupported"):
+        read_context_file(tmp_path / "x.docx")
