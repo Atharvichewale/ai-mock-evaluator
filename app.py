@@ -22,10 +22,12 @@ from src.custom_key import CustomKeyError, build_custom_keys
 from src.pipeline import Evaluator
 from src.preprocess import IMAGE_EXTS
 from src.schemas import NO_KEY_LABEL, SheetReport
+from src.vlm import CudaFatalError
 
 log = logging.getLogger("app")
 
-STATUS_ICON = {"correct": "✅ correct", "partially correct": "🟠 partially correct", "wrong": "❌ wrong"}
+STATUS_ICON = {"correct": "✅ correct", "partially correct": "🟠 partially correct", "wrong": "❌ wrong",
+               "needs review": "⏳ needs review"}
 KEY_SOURCE = {"dataset": "built-in key", "custom": "your key", "model_knowledge": f"⚠️ {NO_KEY_LABEL}"}
 MODE_TEXT = {"dataset": "built-in Data Science exam key", "custom": "your question paper / answer key (temporary RAG collection)",
              "open": "⚠️ no answer key found – answers graded from the model's own knowledge (lower confidence)"}
@@ -45,9 +47,9 @@ def report_table(report: SheetReport) -> pd.DataFrame:
         "Q": r.question_no,
         "Type": r.qtype.upper(),
         "Student answer": r.student_answer or "-",
-        "Status": STATUS_ICON[r.status] + (" (review)" if r.needs_review else ""),
+        "Status": STATUS_ICON[r.status],
         "Key source": KEY_SOURCE[r.key_source],
-        "Marks": f"{r.marks_awarded:g}/{r.max_marks:g}",
+        "Marks": "pending" if r.needs_review else f"{r.marks_awarded:g}/{r.max_marks:g}",
         "Summary": r.summary,
         "Teacher comment": r.teacher_comment,
         "Mistakes → corrections": "\n".join(f"• {m.mistake} → {m.correction}" for m in r.mistakes) or "-",
@@ -60,10 +62,10 @@ def score_markdown(report: SheetReport) -> str:
     short = [q for q in report.questions if q.qtype == "short"]
     counts = {k: sum(q.status == k for q in report.questions) for k in STATUS_ICON}
     return (
-        f"## {report.sheet_name}: **{report.total_awarded:g} / {report.total_max:g}** ({report.percentage:.0f}%)\n"
+        f"## {report.sheet_name}: **{report.score_text}** ({report.percentage:.0f}%)\n"
         f"MCQ **{sum(q.marks_awarded for q in mcq):g}/{sum(q.max_marks for q in mcq):g}** · "
         f"Short answers **{sum(q.marks_awarded for q in short):g}/{sum(q.max_marks for q in short):g}** · "
-        f"✅ {counts['correct']}  🟠 {counts['partially correct']}  ❌ {counts['wrong']} · "
+        f"✅ {counts['correct']}  🟠 {counts['partially correct']}  ❌ {counts['wrong']}  ⏳ {counts['needs review']} · "
         f"{report.seconds:.1f}s · model `{report.model_id}`\n\n"
         f"**Graded against:** {MODE_TEXT[report.key_mode]}"
         + "".join(f"\n\n⚠️ {w}" for w in report.warnings)
@@ -89,6 +91,9 @@ def evaluate(file_path: str | None, questions: str = "", answer_key: str = "", m
                              custom_keys=custom or None, default_max_marks=default_marks)
     except (FileNotFoundError, ValueError) as exc:
         raise gr.Error(str(exc)) from exc
+    except CudaFatalError as exc:
+        log.critical("CUDA context is broken: %s", exc)
+        raise gr.Error(f"GPU failure - the app must be restarted. {exc}") from exc
     except Exception as exc:  # noqa: BLE001
         log.exception("Evaluation failed")
         raise gr.Error(f"Evaluation failed: {exc}") from exc

@@ -38,6 +38,34 @@ class InvalidModelOutput(RuntimeError):
     """Raised when the model keeps returning output that fails JSON/schema validation."""
 
 
+class CudaFatalError(RuntimeError):
+    """The CUDA context is broken (e.g. "an illegal memory access was encountered").
+
+    After such an error every later GPU call fails too, so the sheet (and the benchmark run) must
+    stop immediately; only a fresh process (Kaggle: restart the session) can use the GPU again.
+    """
+
+
+_FATAL_MARKERS = ("illegal memory access", "device-side assert", "unspecified launch failure",
+                  "misaligned address", "an illegal instruction", "cudaerrorlaunchfailure",
+                  "cuda error: unknown error", "cublas_status_execution_failed")
+
+
+def is_cuda_fatal(exc: BaseException) -> bool:
+    """True for CUDA errors that leave the context unusable (not for out-of-memory)."""
+    if isinstance(exc, CudaFatalError):
+        return True
+    msg = str(exc).lower()
+    if "out of memory" in msg:
+        return False
+    return any(m in msg for m in _FATAL_MARKERS)
+
+
+CUDA_FATAL_HELP = ("The GPU's CUDA context is broken and every further GPU call would fail. Stopped this sheet. "
+                   "Restart the Kaggle session (Run > Restart & clear outputs), keep model.parallel: false, and for "
+                   "the exact failing kernel re-run with CUDA_LAUNCH_BLOCKING=1 (notebook cell 4: DEBUG_CUDA = True).")
+
+
 class VisionLanguageModel(Protocol):
     model_id: str
 
@@ -69,6 +97,7 @@ class TransformersVLM:
         self.torch = torch
         self.model_id = profile.model_id
         self.oom_retry_scale = oom_retry_scale
+        self.dead: str | None = None  # set after a fatal CUDA error; every later call fails fast
         base: dict[str, Any] = {"dtype": getattr(torch, profile.dtype), "attn_implementation": "sdpa"}
         if profile.max_memory:
             base["max_memory"] = {int(k) if str(k).isdigit() else k: v for k, v in profile.max_memory.items()}
@@ -116,9 +145,17 @@ class TransformersVLM:
         new_tokens = out[:, inputs["input_ids"].shape[1]:]
         return self.processor.batch_decode(new_tokens, skip_special_tokens=True)[0]
 
+    def _empty_cache(self) -> None:
+        try:
+            self.torch.cuda.empty_cache()
+        except Exception:  # noqa: BLE001 - after a fatal CUDA error even this can fail
+            pass
+
     def generate(self, prompt: str, images: list[Image.Image] | None = None,
                  max_new_tokens: int = 512, meta: dict[str, Any] | None = None) -> str:
         torch = self.torch
+        if self.dead:  # do NOT touch a broken CUDA context again
+            raise CudaFatalError(f"{self.dead}. {CUDA_FATAL_HELP}")
         images = list(images or [])
         idx = self._free.get()  # blocks until a GPU replica is free
         replica = self.replicas[idx]
@@ -133,10 +170,11 @@ class TransformersVLM:
                         text = self._run(replica, prompt, images, max_new_tokens)
                         log.info("GPU %s %s: %.2f MP, peak %.2f GiB", dev, what, pixels / 1e6,
                                  torch.cuda.max_memory_allocated(dev) / 2**30)
+                        self._empty_cache()
                         return text
                     except torch.cuda.OutOfMemoryError:
                         peak = torch.cuda.max_memory_allocated(dev) / 2**30
-                        torch.cuda.empty_cache()
+                        self._empty_cache()
                         if attempt == 1 or not images:
                             log.error("GPU %s %s: CUDA OOM at %.2f MP (peak %.2f GiB) - giving up", dev, what,
                                       pixels / 1e6, peak)
@@ -144,8 +182,12 @@ class TransformersVLM:
                         images = [fit_image(im, int(im.width * im.height * self.oom_retry_scale)) for im in images]
                         log.warning("GPU %s %s: CUDA OOM at %.2f MP (peak %.2f GiB) - retrying at %.2f MP",
                                     dev, what, pixels / 1e6, peak, sum(i.width * i.height for i in images) / 1e6)
-                    finally:
-                        torch.cuda.empty_cache()
+                    except Exception as exc:
+                        if is_cuda_fatal(exc):
+                            self.dead = f"CUDA failure on {dev} during {what}: {type(exc).__name__}: {str(exc)[:200]}"
+                            log.critical("%s. %s", self.dead, CUDA_FATAL_HELP)
+                            raise CudaFatalError(f"{self.dead}. {CUDA_FATAL_HELP}") from exc
+                        raise
         finally:
             self._free.put(idx)
         raise RuntimeError("unreachable")
@@ -155,9 +197,9 @@ class MockVLM:
     """Fake model with realistic outputs; dispatches on `meta['task']`."""
 
     model_id = "mock"
-    parallelism = 2  # exercises the threaded code paths like 2 GPU replicas would
 
-    def __init__(self) -> None:
+    def __init__(self, parallelism: int = 1) -> None:
+        self.parallelism = parallelism  # 2 mimics model.parallel: true (2 GPU replicas, threaded)
         data = json.loads(MOCK_DATA.read_text(encoding="utf-8"))
         self.fixtures: dict[str, dict[str, list[dict[str, Any]]]] = {k: v for k, v in data.items() if not k.startswith("_")}
 
@@ -303,12 +345,24 @@ def mock_overall(meta: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def map_tasks(fn, items: list, model: Any) -> list:  # noqa: ANN001
+    """Apply `fn` to every item: sequentially in THIS thread when the model has one replica
+    (default, stable), or in a thread pool with one worker per GPU replica (model.parallel: true)."""
+    workers = max(1, getattr(model, "parallelism", 1))
+    if workers == 1 or len(items) <= 1:
+        return [fn(x) for x in items]
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(fn, items))
+
+
 # ----------------------------------------------------------------- factory
 @lru_cache(maxsize=2)
-def _load_model(profile_json: str, image_cap: int, oom_retry_scale: float) -> VisionLanguageModel:
+def _load_model(profile_json: str, image_cap: int, oom_retry_scale: float, parallel: bool = False) -> VisionLanguageModel:
     profile = ModelProfile.model_validate_json(profile_json)
     if profile.backend == "mock":
-        return MockVLM()
+        return MockVLM(parallelism=2 if parallel else 1)
     return TransformersVLM(profile, image_cap=image_cap, oom_retry_scale=oom_retry_scale)
 
 
@@ -316,7 +370,7 @@ def get_model(settings: Settings) -> VisionLanguageModel:
     """Return the (cached) model for the active profile."""
     g = settings.generation
     return _load_model(settings.active_profile.model_dump_json(), max(g.page_max_pixels, g.mcq_max_pixels),
-                       g.oom_retry_scale)
+                       g.oom_retry_scale, settings.model.parallel)
 
 
 def load_prompt(settings: Settings, name: str) -> str:

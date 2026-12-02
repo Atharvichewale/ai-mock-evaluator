@@ -134,9 +134,11 @@ MCQs are now read by three independent readers ([src/mcq.py](src/mcq.py)), combi
 3. **ocr**: PaddleOCR lines parsed as `number letter`. The number comes from the line order, because handwritten
    numbers are often misread (`S.`=5, `IS`=15) while the letter is fine.
 
-Default `mcq.strategy: priority` with order `crop → page → ocr`: a lower source only fills gaps. `vote` (majority) is
-available. `benchmark.py --mcq-only` reports the accuracy of **each source separately**, so the "before" (`page`) and
-"after" (`final`) numbers come from one run.
+**Default since Kaggle run #3: `mcq.sources: [ocr, page]`, `strategy: vote`** (on a tie, OCR wins). Run #3 measured
+`ocr` **92.5%** and the combined `final` **95%**, while the `crop` reader scored **0%**, and the CUDA crash (E8 in
+[PROGRESS_TRACKER.md](PROGRESS_TRACKER.md)) started at the crop step. The crop reader is therefore **disabled**; add
+`crop` back to `mcq.sources` to re-enable it. `benchmark.py --mcq-only` reports the accuracy of **each source
+separately**, so the "before" (`page`) and "after" (`final`) numbers come from one run.
 
 **Measured locally (CPU, real PaddleOCR, all 50 sheets, vs the teacher CSV letters)** for the OCR reader alone:
 
@@ -153,7 +155,9 @@ last-resort source. The VLM `crop` and `page` numbers need a GPU and are measure
 ### Speed
 
 The first run took ~260 s per sheet. Changes:
-- **Both T4s used**: the 4B model is loaded once per GPU (`devices: [cuda:0, cuda:1]`), so pages and grading batches run in parallel.
+- **Optional 2-GPU mode** (`model.parallel: true`, **off by default since run #3**): the 4B model is loaded once per GPU
+  (`devices: [cuda:0, cuda:1]`) and pages / grading batches run in threads. The default is ONE model on cuda:0 with pages
+  processed one after another, because run #3 hit a CUDA illegal-memory-access error in the parallel setup.
 - **Batch grading**: all short answers of a sheet are graded in one call per 8 answers
   ([prompts/grade_batch.txt](prompts/grade_batch.txt)) instead of one call each, with terse output (≤15-word summary and comment).
 - **Fewer tokens**: transcription omits empty fields; lower `max_new_tokens`.
@@ -187,8 +191,23 @@ has no flash attention, so that attention costs several GiB. Fixes in [src/vlm.p
 - Grades are **normalised instead of rejected**: marks like `"1.5/2"` are parsed, clamped to the range and rounded to 0.5,
   and the status is derived from the marks. Only output without any marks is invalid and retried.
 - Every invalid output is logged with its **raw text** and stored in the debug trace.
-- Answers missing from a batch reply are re-graded one by one. If that also fails, the question is shown as
-  **"NOT GRADED … please grade manually"** (`needs_review`) in the table, the JSON and the image. Nothing is silently dropped.
+- Answers missing from a batch reply are re-graded one by one. If that also fails, the question gets the status
+  **"needs review"**: an amber **"?"** and "Qn review" on the image, "⏳ needs review / pending" in the table. It is
+  **not** shown as a red ✗ with 0 marks and is **excluded from the total**, which reads e.g. **"12/50 + 3 pending review"**.
+  The benchmark excludes these questions from the per-question metrics. Nothing is silently dropped.
+
+### CUDA stability (fix for E8 "an illegal memory access was encountered")
+
+After this error the GPU's CUDA context is unusable for the rest of the process, so retrying only produces more errors.
+- **Fail fast**: [src/vlm.py](src/vlm.py) recognises fatal CUDA errors (illegal memory access, device-side assert,
+  launch failure; *not* out-of-memory), marks the model as dead and raises `CudaFatalError` with a clear message. Later
+  calls fail immediately without touching the GPU, the sheet stops at once, and `benchmark.py` stops the run and lists
+  the remaining sheets as skipped in `summary.md`. The app shows "GPU failure - the app must be restarted".
+- **Stable defaults**: one model on cuda:0, sequential pages (no threads), MCQ crop reader off.
+- **PaddlePaddle on CPU only**: the CPU wheel is installed, `paddle.set_device("cpu")` is called after import, and every
+  PaddleOCR model gets `device="cpu"`, so Paddle never initialises CUDA next to torch.
+- **Debugging**: notebook cell 4 has `DEBUG_CUDA = True` (sets `CUDA_LAUNCH_BLOCKING=1`); cell 7c runs one sheet that way
+  so the traceback points at the failing operation.
 
 **Which key is used for a sheet** (reported as `key_mode` in the JSON and shown in the app):
 
@@ -239,7 +258,7 @@ python -m venv .venv
 pip install -r requirements-mock.txt
 $env:MOCK_MODELS="1"                   # bash: export MOCK_MODELS=1
 
-pytest                                 # 89 tests
+pytest                                 # 101 tests
 python scripts/ingest.py --reset       # build ChromaDB (mock embeddings)
 python app.py --no-share               # http://localhost:7860, click an example sheet
 python scripts/benchmark.py --limit 3  # needs data/Student_Pdf locally; writes results/mock/
@@ -407,7 +426,7 @@ src/
   mock_data/               transcriptions of the 2 sample sheets (MOCK mode)
 prompts/                   transcribe / read_mcq / grade / grade_batch / grade_no_key / overall / read_teacher_marks
 scripts/                   prepare_data.py, ingest.py, benchmark.py
-tests/                     89 pytest tests (MOCK mode)
+tests/                     101 pytest tests (MOCK mode)
 notebooks/kaggle_run.ipynb end-to-end Kaggle run
 data/                      questions, answer key, rubric notes, anonymised marks, 2 sample sheets
 results/                   benchmark.csv, summary.md (real runs only; mock runs go to results/mock/)

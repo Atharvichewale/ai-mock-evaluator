@@ -13,6 +13,8 @@ import re
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 Status = Literal["correct", "partially correct", "wrong"]
+# Final result status: grading statuses + "needs review" (could not be graded automatically).
+ResultStatus = Literal["correct", "partially correct", "wrong", "needs review"]
 QuestionType = Literal["mcq", "short"]
 KeySource = Literal["dataset", "custom", "model_knowledge"]  # where the grading reference came from
 KeyMode = Literal["dataset", "custom", "open"]                # how the whole sheet was graded
@@ -245,7 +247,7 @@ class QuestionResult(BaseModel):
     qtype: QuestionType
     question: str
     student_answer: str
-    status: Status
+    status: ResultStatus
     marks_awarded: float
     max_marks: float
     summary: str
@@ -254,9 +256,16 @@ class QuestionResult(BaseModel):
     page: int | None = None
     box: BBox | None = None
     retrieval_method: str | None = None
-    needs_review: bool = False  # True if the grader fell back after invalid outputs
+    needs_review: bool = False  # True if it could not be graded automatically (pending teacher review)
     key_source: KeySource = "dataset"
     low_confidence: bool = False  # graded without an answer key (model's own knowledge)
+
+    @model_validator(mode="after")
+    def _review_is_not_a_grade(self) -> "QuestionResult":
+        """An ungraded answer is "needs review" with no marks - never a fake "wrong, 0"."""
+        if self.needs_review or self.status == "needs review":
+            self.needs_review, self.status, self.marks_awarded = True, "needs review", 0.0
+        return self
 
 
 class OverallOutput(BaseModel):
@@ -282,7 +291,18 @@ class SheetReport(BaseModel):
     annotated_images: list[str] = Field(default_factory=list)
     seconds: float = 0.0
     warnings: list[str] = Field(default_factory=list)  # e.g. a page that could not be read (CUDA OOM)
+    pending_review: int = 0  # questions not graded automatically (excluded from total_awarded)
 
     @property
     def percentage(self) -> float:
         return 100.0 * self.total_awarded / self.total_max if self.total_max else 0.0
+
+    @property
+    def score_text(self) -> str:
+        """e.g. "12/50 + 3 pending review"."""
+        return score_text(self.total_awarded, self.total_max, self.pending_review)
+
+
+def score_text(total: float, max_total: float, pending: int = 0) -> str:
+    """Total as shown everywhere: questions pending review are excluded and counted separately."""
+    return f"{total:g}/{max_total:g}" + (f" + {pending} pending review" if pending else "")

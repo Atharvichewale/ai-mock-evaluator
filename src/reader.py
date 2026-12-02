@@ -11,7 +11,7 @@ from src.config import Settings
 from src.ocr import LineDetector, locate_answers
 from src.preprocess import PreparedPage
 from src.schemas import OcrLine, PageTranscription, StudentAnswer
-from src.vlm import VisionLanguageModel, transcribe_page
+from src.vlm import CudaFatalError, VisionLanguageModel, is_cuda_fatal, transcribe_page
 
 log = logging.getLogger(__name__)
 
@@ -52,22 +52,36 @@ def read_sheet(pages: list[PreparedPage], model: VisionLanguageModel, detector: 
             return transcribe_page(model, p.enhanced, settings, sheet=sheet_name, page=p.index, keys=keys,
                                    custom=custom, source=source, trace=page_traces[p.index])
         except Exception as exc:  # noqa: BLE001
+            if is_cuda_fatal(exc):  # dead CUDA context: stop the sheet now, do not try the other pages
+                if isinstance(exc, CudaFatalError):
+                    raise
+                raise CudaFatalError(str(exc)) from exc
             failed[p.index] = f"{type(exc).__name__}: {str(exc)[:300]}"
             log.error("Page %d of %s could not be read: %s", p.index + 1, sheet_name or "sheet", failed[p.index])
             return PageTranscription(answers=[])
 
-    with ThreadPoolExecutor(max_workers=max(1, getattr(model, "parallelism", 1))) as pool:
-        futures = {p.index: pool.submit(transcribe, p) for p in live}
-        # OCR (CPU) runs meanwhile, in this thread: Paddle predictors are not shared across threads.
-        lines = {}
+    def ocr(p: PreparedPage) -> list[OcrLine]:
+        try:
+            return detector.detect(p.enhanced) if detector else []
+        except Exception as exc:  # noqa: BLE001 - OCR only positions the marks; keep going
+            log.warning("OCR failed on page %d (%s: %s) - marks will be placed approximately",
+                        p.index + 1, type(exc).__name__, exc)
+            return []
+
+    lines: dict[int, list[OcrLine]] = {}
+    transcriptions: dict[int, PageTranscription] = {}
+    if getattr(model, "parallelism", 1) <= 1:
+        # Default (stable): one page after another, everything in this thread.
         for p in live:
-            try:
-                lines[p.index] = detector.detect(p.enhanced) if detector else []
-            except Exception as exc:  # noqa: BLE001 - OCR only positions the marks; keep going
-                log.warning("OCR failed on page %d (%s: %s) - marks will be placed approximately",
-                            p.index + 1, type(exc).__name__, exc)
-                lines[p.index] = []
-        transcriptions = {i: f.result() for i, f in futures.items()}
+            transcriptions[p.index] = transcribe(p)
+            lines[p.index] = ocr(p)
+    else:
+        # model.parallel: true -> pages on the GPU replicas in threads; OCR (CPU) meanwhile in this thread.
+        with ThreadPoolExecutor(max_workers=getattr(model, "parallelism", 1)) as pool:
+            futures = {p.index: pool.submit(transcribe, p) for p in live}
+            for p in live:
+                lines[p.index] = ocr(p)
+            transcriptions = {i: f.result() for i, f in futures.items()}
 
     answers: dict[int, StudentAnswer] = {}
     last_q: int | None = None

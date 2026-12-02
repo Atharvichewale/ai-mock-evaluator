@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import logging
 import re
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
 
@@ -17,7 +16,8 @@ from src.config import Settings
 from src.mcq import choice_from_text
 from src.schemas import (NO_KEY_LABEL, BatchGradeOutput, GradeOutput, KeySource, Mistake, OverallOutput,
                          QuestionKey, QuestionResult, RetrievedContext, StudentAnswer)
-from src.vlm import InvalidModelOutput, VisionLanguageModel, generate_json, load_prompt
+from src.vlm import (InvalidModelOutput, VisionLanguageModel, generate_json, is_cuda_fatal,
+                     load_prompt, map_tasks)
 
 log = logging.getLogger(__name__)
 
@@ -240,13 +240,14 @@ def grade_batch(model: VisionLanguageModel, items: list[GradeItem], settings: Se
                      "no_key": not (it.key and it.key.answer_key)} for it in chunk]},
                 trace=trace)
         except Exception as exc:  # noqa: BLE001 - invalid JSON, CUDA OOM, ...: fall back per question
+            if is_cuda_fatal(exc):
+                raise
             log.error("Batch grading failed for Q%s: %s: %s", [it.answer.question_no for it in chunk],
                       type(exc).__name__, exc)
             return {}
         return {r.question_no: r for r in out.results}
 
-    with ThreadPoolExecutor(max_workers=max(1, getattr(model, "parallelism", 1))) as pool:
-        replies = list(pool.map(run, chunks))
+    replies = map_tasks(run, chunks, model)
     missing: list[GradeItem] = []
     for chunk, reply in zip(chunks, replies):
         for it in chunk:
@@ -261,12 +262,13 @@ def grade_batch(model: VisionLanguageModel, items: list[GradeItem], settings: Se
             try:
                 return _grade_one(model, it, settings, trace)
             except Exception as exc:  # noqa: BLE001 - e.g. CUDA OOM: visible "not graded", never silent
+                if is_cuda_fatal(exc):
+                    raise
                 log.error("Q%d could not be graded: %s: %s", it.answer.question_no, type(exc).__name__, exc)
                 return _not_graded(it, f"{type(exc).__name__}: {str(exc)[:120]}")
 
-        with ThreadPoolExecutor(max_workers=max(1, getattr(model, "parallelism", 1))) as pool:
-            for it, r in zip(missing, pool.map(safe_one, missing)):
-                results[it.answer.question_no] = r
+        for it, r in zip(missing, map_tasks(safe_one, missing, model)):
+            results[it.answer.question_no] = r
     return results
 
 
@@ -296,6 +298,8 @@ def overall_feedback(model: VisionLanguageModel, results: list[QuestionResult], 
                              meta={"task": "overall", "total": total, "max_total": max_total, "weak_questions": weak},
                              trace=trace)
     except Exception as exc:  # noqa: BLE001 - invalid JSON or CUDA OOM: template instead
+        if is_cuda_fatal(exc):
+            raise
         log.error("Overall feedback failed, using template: %s: %s", type(exc).__name__, exc)
         return OverallOutput(
             overall_summary=f"The student scored {total:g}/{max_total:g}.",

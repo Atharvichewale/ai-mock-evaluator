@@ -15,13 +15,13 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
 from src.preprocess import PreparedPage
-from src.schemas import NO_KEY_LABEL, QuestionResult
+from src.schemas import NO_KEY_LABEL, QuestionResult, score_text
 
 log = logging.getLogger(__name__)
 
-GREEN, ORANGE, RED = (22, 150, 60), (230, 130, 0), (210, 30, 30)
+GREEN, ORANGE, RED, AMBER = (22, 150, 60), (230, 130, 0), (210, 30, 30), (200, 150, 0)
 INK, GREY = (30, 30, 30), (120, 120, 120)
-COLORS = {"correct": GREEN, "partially correct": ORANGE, "wrong": RED}
+COLORS = {"correct": GREEN, "partially correct": ORANGE, "wrong": RED, "needs review": AMBER}
 FONT_CANDIDATES = ("DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "arial.ttf",
                    "C:/Windows/Fonts/arial.ttf")
 
@@ -52,16 +52,25 @@ def draw_cross(d: ImageDraw.ImageDraw, x: int, y: int, s: int, color: tuple[int,
     d.line([(x + s, y), (x, y + s)], fill=color, width=w)
 
 
+def draw_question_mark(d: ImageDraw.ImageDraw, x: int, y: int, s: int, color: tuple[int, int, int]) -> None:
+    d.text((x + s // 2, y + s // 2), "?", font=font(int(s * 1.25), bold=True), fill=color, anchor="mm")
+
+
 def draw_mark(d: ImageDraw.ImageDraw, status: str, x: int, y: int, s: int, w: int) -> None:
-    """Green tick (correct), orange tick (partial), red cross (wrong)."""
+    """Green tick (correct), orange tick (partial), red cross (wrong), amber "?" (needs review)."""
     color = COLORS[status]
-    (draw_cross if status == "wrong" else draw_tick)(d, x, y, s, color, w)
+    if status == "needs review":
+        draw_question_mark(d, x, y, s, color)
+    elif status == "wrong":
+        draw_cross(d, x, y, s, color, w)
+    else:
+        draw_tick(d, x, y, s, color, w)
 
 
 def note_text(r: QuestionResult) -> str:
     """Short correction note shown next to an answer."""
     if r.needs_review:
-        return "Needs manual review"
+        return "Needs manual review (not graded, not counted in the total)"
     if r.status == "correct":
         return ""
     if r.qtype == "mcq":  # one-liner: just the correct letter
@@ -72,7 +81,7 @@ def note_text(r: QuestionResult) -> str:
 
 
 def annotate_page(page: PreparedPage, results: list[QuestionResult], *, header: str,
-                  total: float | None = None, max_total: float | None = None,
+                  total: float | None = None, max_total: float | None = None, pending: int = 0,
                   footer_note: str = "") -> Image.Image:
     """Render one annotated page."""
     src = page.display.convert("RGB")
@@ -94,11 +103,11 @@ def annotate_page(page: PreparedPage, results: list[QuestionResult], *, header: 
         d.text((12 * unit, header_h // 2 + 10 * unit), footer_note[:110], font=f_note_header(unit), fill=GREY, anchor="lm")
     if total is not None and max_total:
         pct = 100 * total / max_total
-        label = f"Total: {total:g} / {max_total:g}  ({pct:.0f}%)"
+        label = f"Total: {score_text(total, max_total, pending)}" + ("" if pending else f"  ({pct:.0f}%)")
         tw = d.textlength(label, font=f_head)
         bx1, by0, by1 = w + panel_w - 12 * unit, 8 * unit, header_h - 8 * unit
         bx0 = int(bx1 - tw - 24 * unit)
-        color = GREEN if pct >= 60 else ORANGE if pct >= 40 else RED
+        color = AMBER if pending else GREEN if pct >= 60 else ORANGE if pct >= 40 else RED
         d.rounded_rectangle([bx0, by0, bx1, by1], radius=6 * unit, outline=color, width=3 * unit, fill="white")
         d.text(((bx0 + bx1) // 2, (by0 + by1) // 2), label, font=f_head, fill=color, anchor="mm")
 
@@ -117,10 +126,11 @@ def annotate_page(page: PreparedPage, results: list[QuestionResult], *, header: 
 
         ny = max(y0, cursor)
         d.line([(bx, y0 + 4 * unit), (px - 2 * unit, ny + 6 * unit)], fill=color, width=unit)  # leader line
-        label = f"Q{r.question_no}  {r.marks_awarded:g}/{r.max_marks:g}" + ("  *" if r.low_confidence else "")
+        label = (f"Q{r.question_no}  review" if r.needs_review
+                 else f"Q{r.question_no}  {r.marks_awarded:g}/{r.max_marks:g}") + ("  *" if r.low_confidence else "")
         d.text((px, ny), label, font=f_mark, fill=color)
         note = note_text(r)
-        if r.qtype == "mcq":  # keep MCQs to a single line so 20 of them fit on one page
+        if r.qtype == "mcq" and not r.needs_review:  # keep MCQs to a single line so 20 fit on one page
             if note:
                 d.text((px + d.textlength(label, font=f_mark) + 8 * unit, ny + 2 * unit), note, font=f_note, fill=INK)
             ny += int(f_mark.size * 1.25) if hasattr(f_mark, "size") else 14 * unit
@@ -148,8 +158,9 @@ def annotate_sheet(pages: list[PreparedPage], results: list[QuestionResult], out
     """Annotate every non-blank page and save PNGs (plus one combined PNG, returned last)."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    total = sum(r.marks_awarded for r in results)
+    total = sum(r.marks_awarded for r in results if not r.needs_review)
     max_total = sum(r.max_marks for r in results)
+    pending = sum(r.needs_review for r in results)
     unplaced = [r for r in results if r.box is None]
     notes = []
     if any(r.low_confidence for r in results):
@@ -165,7 +176,7 @@ def annotate_sheet(pages: list[PreparedPage], results: list[QuestionResult], out
         img = annotate_page(
             page, [r for r in results if r.page == page.index],
             header=f"{sheet_name}  -  page {page.index + 1}/{len(pages)}",
-            total=total if i == 0 else None, max_total=max_total if i == 0 else None,
+            total=total if i == 0 else None, max_total=max_total if i == 0 else None, pending=pending,
             footer_note=missing_note if i == 0 else "",
         )
         path = out_dir / f"{sheet_name}_page{page.index + 1}_annotated.png"

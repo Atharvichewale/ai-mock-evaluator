@@ -26,7 +26,7 @@ from src.preprocess import PreparedPage, prepare_sheet
 from src.rag import AnswerKeyStore
 from src.reader import SheetReading, read_sheet
 from src.schemas import KeyMode, KeySource, QuestionKey, QuestionResult, RetrievedContext, SheetReport, StudentAnswer
-from src.vlm import get_model
+from src.vlm import get_model, is_cuda_fatal
 
 log = logging.getLogger(__name__)
 
@@ -153,6 +153,8 @@ class Evaluator:
                 try:
                     crop = vlm_mcq_letters(self.model, tiles, numbers, s, sheet=sheet, page=idx, trace=raw)
                 except Exception as exc:  # noqa: BLE001 - other readers still give letters
+                    if is_cuda_fatal(exc):
+                        raise
                     log.error("MCQ crop reading failed on page %d: %s: %s", idx + 1, type(exc).__name__, exc)
                     reading.failed_pages.setdefault(-1 - idx, f"MCQ crop page {idx + 1}: {type(exc).__name__}: {exc}")
                     crop = {}
@@ -230,7 +232,8 @@ class Evaluator:
         images = annotate_sheet(pages, results, out, sheet)
         report = SheetReport(
             sheet_name=sheet, model_id=s.active_profile.model_id, key_mode=key_mode, questions=results,
-            total_awarded=sum(r.marks_awarded for r in results), total_max=sum(r.max_marks for r in results),
+            total_awarded=sum(r.marks_awarded for r in results if not r.needs_review),
+            total_max=sum(r.max_marks for r in results), pending_review=sum(r.needs_review for r in results),
             overall_summary=overall.overall_summary, overall_comment=overall.overall_comment,
             annotated_images=[str(p) for p in images], seconds=round(time.perf_counter() - t0, 2),
             warnings=[f"Page {i + 1} could not be read ({err}); its answers are missing." if i >= 0 else err

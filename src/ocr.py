@@ -179,8 +179,27 @@ def paddleocr_module():  # noqa: ANN201 - returns the paddleocr module
         err = PaddleUnavailable(f"PaddleOCR import failed: {type(exc).__name__}: {exc}")
         _PADDLE["error"] = err
         raise err from exc
+    _force_paddle_cpu()
     _PADDLE["module"] = paddleocr
     return paddleocr
+
+
+def _force_paddle_cpu() -> None:
+    """PaddlePaddle must never touch the GPU: it shares the process (and the CUDA driver) with torch.
+
+    requirements.txt installs the CPU-only wheel; this also covers a GPU wheel being present.
+    """
+    try:
+        import paddle
+
+        paddle.set_device("cpu")
+        cuda_build = bool(paddle.device.is_compiled_with_cuda())
+        log.info("PaddlePaddle %s running on CPU (GPU-capable build: %s)", paddle.__version__, cuda_build)
+        if cuda_build:
+            log.warning("A GPU build of PaddlePaddle is installed; it is forced to CPU. Prefer the CPU wheel "
+                        "(pip install paddlepaddle==3.2.0) so it cannot initialise CUDA next to torch.")
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Could not force PaddlePaddle to CPU: %s: %s", type(exc).__name__, exc)
 
 
 class PaddleLineDetector:
@@ -198,8 +217,8 @@ class PaddleLineDetector:
         TextDetection, TextRecognition = paddleocr.TextDetection, paddleocr.TextRecognition  # noqa: N806
         rec_model = rec_model or ("en_PP-OCRv5_mobile_rec" if lang == "en" else "PP-OCRv5_mobile_rec")
         self.whiten_above = whiten_above
-        self.det = TextDetection(model_name=det_model or "PP-OCRv5_mobile_det")
-        self.rec = TextRecognition(model_name=rec_model)
+        self.det = TextDetection(model_name=det_model or "PP-OCRv5_mobile_det", device="cpu")
+        self.rec = TextRecognition(model_name=rec_model, device="cpu")
         log.info("Loaded PaddleOCR modules (det=%s, rec=%s)", det_model, rec_model)
 
     def detect(self, image: Image.Image) -> list[OcrLine]:
@@ -379,7 +398,7 @@ def get_orientation_fn(settings: Settings):  # noqa: ANN201 - returns Orientatio
     if settings.mock_models or not settings.ocr.orientation_classifier or settings.ocr.backend == "none":
         return None
     try:
-        clf = paddleocr_module().DocImgOrientationClassification(model_name="PP-LCNet_x1_0_doc_ori")
+        clf = paddleocr_module().DocImgOrientationClassification(model_name="PP-LCNet_x1_0_doc_ori", device="cpu")
     except Exception as exc:  # noqa: BLE001
         log.warning("Orientation classifier unavailable (%s: %s) - relying on EXIF orientation only",
                     type(exc).__name__, exc)

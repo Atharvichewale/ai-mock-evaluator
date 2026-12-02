@@ -89,6 +89,9 @@ class ModelProfile(BaseModel):
 
 class ModelConfig(BaseModel):
     profile: str = "qwen3vl-4b"
+    # False (default, stable): ONE replica on the profile's device_map, pages processed sequentially.
+    # True: one replica per entry in the profile's `devices` (e.g. both T4s), pages/batches in threads.
+    parallel: bool = False
     profiles: dict[str, ModelProfile] = Field(default_factory=dict)
 
 
@@ -108,8 +111,8 @@ class McqConfig(BaseModel):
     """Dedicated multiple-choice reading (see src/mcq.py)."""
 
     enabled: bool = True
-    strategy: Literal["priority", "vote"] = "priority"  # priority: first source with a letter wins
-    sources: list[str] = Field(default_factory=lambda: ["crop", "page", "ocr"])  # priority order / vote tie-break
+    strategy: Literal["priority", "vote"] = "vote"  # vote = majority; ties -> first source in `sources`
+    sources: list[str] = Field(default_factory=lambda: ["ocr", "page"])  # "crop" disabled: 0% + CUDA crash (run #3)
     max_new_tokens: int = 220
     tile_height: int = 900
 
@@ -141,12 +144,15 @@ class Settings(BaseModel):
         if self.mock_models:
             return ModelProfile(backend="mock", model_id="mock")
         try:
-            return self.model.profiles[self.model.profile]
+            profile = self.model.profiles[self.model.profile]
         except KeyError as exc:
             raise ValueError(
                 f"Model profile '{self.model.profile}' not found in config.yaml. "
                 f"Available: {sorted(self.model.profiles)}"
             ) from exc
+        if not self.model.parallel and profile.devices:
+            return profile.model_copy(update={"devices": None})  # single replica on device_map
+        return profile
 
     def resolve(self, path: Path) -> Path:
         """Resolve a config path relative to the project root."""

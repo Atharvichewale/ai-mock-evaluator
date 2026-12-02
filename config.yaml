@@ -56,13 +56,16 @@ fallback:                     # no answer key and question not in ChromaDB
 # Pluggable model layer: pick a profile, no code changes needed.
 model:
   profile: qwen3vl-4b
+  parallel: false             # false (default, stable): ONE model on cuda:0, pages one after another.
+                              # true: one model copy per GPU in the profile's `devices`, pages/batches in threads
+                              # (faster, but run #3 hit "CUDA error: an illegal memory access" in this mode)
   profiles:
     qwen3vl-4b:               # default: fits on ONE T4 in fp16 (~9 GB weights)
       backend: transformers
       model_id: Qwen/Qwen3-VL-4B-Instruct
       dtype: float16          # T4 has no bf16
       device_map: "cuda:0"
-      devices: ["cuda:0", "cuda:1"]  # one copy per T4 -> pages / grading batches run in parallel
+      devices: ["cuda:0", "cuda:1"]  # used ONLY when model.parallel: true
       load_in_4bit: false
     qwen3vl-8b-2gpu:          # 8B fp16 (~17 GB) split across both T4s
       backend: transformers
@@ -102,8 +105,11 @@ generation:
 
 mcq:                          # dedicated multiple-choice reading (src/mcq.py)
   enabled: true
-  strategy: priority          # priority = first source (in order) that read a letter wins; vote = majority
-  sources: [crop, page, ocr]  # crop = VLM on the MCQ block at full resolution (dedicated prompt)
+  strategy: vote              # vote = majority across sources; ties -> first source listed
+  sources: [ocr, page]        # run #3: ocr 92.5%, final 95%. "crop" (VLM on the MCQ block) is DISABLED:
+                              # it scored 0% and the CUDA illegal-memory-access crash started there.
+                              # Add it back to the list to re-enable.
+                              # crop = VLM on the MCQ block at full resolution (dedicated prompt)
                               # page = full-page transcription (the old behaviour)
                               # ocr  = PaddleOCR lines (CPU; ~45-60% alone on this handwriting -> last resort)
   max_new_tokens: 220

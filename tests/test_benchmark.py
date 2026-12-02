@@ -47,4 +47,4 @@ def test_summary_markdown() -> None:
                             "seconds": 1.0}])
     md = summarise(df, sheets, load_settings(), argparse.Namespace(official_key=False, label_source="test"))
     assert "| Short: within ±1 mark | 100.0% |" in md
-    assert "| Student_9 | 3.5 | 4 | 0.5 | 1.0 |" in md
+    assert "| Student_9 | 3.5 | 0 | 4 | 0.5 | 1.0 |" in md  # sheet | predicted | pending review | teacher | ...

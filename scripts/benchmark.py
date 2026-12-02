@@ -35,6 +35,7 @@ from src.config import Settings, get_settings, setup_logging  # noqa: E402
 from src.grader import parse_choice  # noqa: E402
 from src.pipeline import Evaluator  # noqa: E402
 from src.schemas import SheetReport  # noqa: E402
+from src.vlm import is_cuda_fatal  # noqa: E402
 
 log = logging.getLogger("benchmark")
 
@@ -121,7 +122,9 @@ def compare(report: SheetReport, labels: pd.Series | None, mcq_key: dict[int, st
                "pred_answer": q.student_answer, "pred_marks": q.marks_awarded, "pred_status": q.status,
                "max_marks": q.max_marks, "needs_review": q.needs_review,
                "teacher_answer": "", "teacher_marks": None, "teacher_status": "", "excluded": ""}
-        if labels is None:
+        if q.needs_review:
+            row["excluded"] = "needs review (not graded)"
+        elif labels is None:
             row["excluded"] = "no label"
         elif q.qtype == "mcq" and not raw:
             row["excluded"] = "no MCQ label"
@@ -146,6 +149,14 @@ def compare(report: SheetReport, labels: pd.Series | None, mcq_key: dict[int, st
             row["abs_err"] = abs(q.marks_awarded - row["teacher_marks"])
         rows.append(row)
     return rows
+
+
+def stop_after_cuda_failure(remaining: list[str]) -> list[dict]:
+    """After a fatal CUDA error the GPU is unusable in this process: record the skipped sheets."""
+    log.critical("Stopping the benchmark: CUDA context is broken. %d sheet(s) not run. Restart the session.",
+                 len(remaining))
+    return [{"sheet": s, "error": "SKIPPED: benchmark stopped after a fatal CUDA error (restart the session)",
+             "where": ""} for s in remaining]
 
 
 def error_record(sheet: str, exc: BaseException) -> dict:
@@ -227,11 +238,15 @@ def summarise(df: pd.DataFrame, sheets: pd.DataFrame, settings: Settings, args: 
         "",
         "## Per sheet",
         "",
-        "| Sheet | Predicted | Teacher | Abs. error | Seconds |",
-        "|---|---|---|---|---|",
-        *[f"| {r.sheet} | {r.pred_total:g} | {'' if pd.isna(r.teacher_total) else f'{r.teacher_total:g}'} | "
+        "| Sheet | Predicted | Pending review | Teacher | Abs. error | Seconds |",
+        "|---|---|---|---|---|---|",
+        *[f"| {r.sheet} | {r.pred_total:g} | {int(getattr(r, 'pending', 0))} | "
+          f"{'' if pd.isna(r.teacher_total) else f'{r.teacher_total:g}'} | "
           f"{'' if pd.isna(r.total_abs_err) else f'{r.total_abs_err:g}'} | {r.seconds:.1f} |"
           for r in sheets.itertuples()],
+        "",
+        "Questions pending review are not graded: they are excluded from the per-question metrics and score 0 in "
+        "the predicted total (so the total error is an upper bound for those sheets).",
         "",
         "Status: correct = full marks, wrong = 0, otherwise partially correct. "
         "Binary accuracy compares 'full marks' vs 'not full marks'.",
@@ -276,6 +291,9 @@ def mcq_only(ev: Evaluator, sheets: list[str], sheet_dir: Path, labels: pd.DataF
         except Exception as exc:  # noqa: BLE001
             log.exception("Sheet %s failed", sheet)
             errors.append(error_record(sheet, exc))
+            if is_cuda_fatal(exc):
+                errors += stop_after_cuda_failure(sheets[i:])
+                break
             continue
         errors += [{"sheet": sheet, "error": f"page {k + 1}: {v}" if k >= 0 else v, "where": ""}
                    for k, v in reading.failed_pages.items()]
@@ -378,6 +396,9 @@ def main() -> None:
         except Exception as exc:  # noqa: BLE001 - keep benchmarking the other sheets
             log.exception("Sheet %s failed", sheet)
             errors.append(error_record(sheet, exc))
+            if is_cuda_fatal(exc):  # the CUDA context is dead: every further sheet would fail too
+                errors += stop_after_cuda_failure(sheets[i:])
+                break
             continue
         errors += [{"sheet": sheet, "error": w, "where": ""} for w in report.warnings]
         lab = labels.loc[sheet] if sheet in labels.index else None
@@ -387,8 +408,9 @@ def main() -> None:
         if args.debug:
             save_debug(out, sheet, sheet_cmp, trace)
         t_total = float(lab["total"]) if lab is not None and str(lab.get("total", "")).strip() else float("nan")
-        sheet_rows.append({"sheet": sheet, "pred_total": report.total_awarded, "teacher_total": t_total,
-                           "total_abs_err": abs(report.total_awarded - t_total), "seconds": report.seconds})
+        sheet_rows.append({"sheet": sheet, "pred_total": report.total_awarded, "pending": report.pending_review,
+                           "teacher_total": t_total, "total_abs_err": abs(report.total_awarded - t_total),
+                           "seconds": report.seconds})
         elapsed = time.perf_counter() - t_start
         per = elapsed / i
         log.info("[%d/%d] %s: %.1f vs teacher %s | %.1fs/sheet, ETA %.1f min",

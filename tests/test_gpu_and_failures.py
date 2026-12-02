@@ -38,6 +38,7 @@ def _vlm(n_replicas: int, run) -> TransformersVLM:  # noqa: ANN001
     vlm.torch = _fake_torch()
     vlm.model_id = "fake"
     vlm.oom_retry_scale = 0.6
+    vlm.dead = None
     vlm.replicas = [{"model": None, "device": f"cuda:{i}", "lock": threading.Lock()} for i in range(n_replicas)]
     vlm.parallelism = n_replicas
     vlm._free = queue.Queue()
