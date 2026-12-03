@@ -19,6 +19,13 @@ Safe rollback point: git tag **`working-v1`** = commit `cb6487f`, the version th
 | Short-answer grading | Run #4: stricter than the teacher (Student_1 **24 vs 33**). Prompts + demo rubric notes changed to teacher-like marking, calibrated on Student_1/2 only - verify in run #5 |
 | Speed | Target ~150 s/sheet: one grading call per sheet, smaller token budgets, per-stage timings - verify in run #5 |
 
+## Client requests
+
+- 2026-12-03: client asked for "estimations and requirements of instances we need to use for this setup". Added
+  [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) with hardware requirements, AWS instances, the measured Kaggle T4 times
+  (46 s for a 1-page sheet, ~235 s for the 4-page exam) and cost estimates per sheet and per day. Also added
+  `scripts/estimate_cost.py` and a README section "Deployment & cost". Times on L4 / A10G are not measured yet.
+
 ## Runs
 
 ### Run #4 (2026-12-02, commit `cb6487f`, tagged `working-v1`)

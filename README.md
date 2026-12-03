@@ -234,7 +234,22 @@ stage). Questions pending review are excluded from per-question metrics and coun
 Locally (CPU, real PaddleOCR, **all 50 sheets**), the OCR MCQ reader alone scored 54.4% with the Kaggle-default settings
 used then; on Kaggle it reached 92.5% on its sample, so OCR accuracy varies a lot between sheets and handwriting styles.
 
-## 8. Project structure
+## 8. Deployment & cost
+
+The app needs one NVIDIA GPU with 16 GB of memory (T4 or L4), 16-32 GB of RAM, 4-8 vCPUs and about 50 GB of SSD. It
+runs Qwen3-VL-4B fp16, which peaks at ~14 GB on the GPU. A 24 GB GPU (L4 / A10G) is only needed for the 8B model.
+Measured on a Kaggle T4: **46 s** for a 1-page sheet with 3 questions, and **~235 s** for the 4-page, 35-question exam.
+All models are open-weight, so the only cost is the GPU machine. The cost figures below are **estimates** (AWS
+us-east-1 on-demand, Dec 2026, 1 USD = ₹88). For other volumes, run `python scripts/estimate_cost.py --sheets-per-day N`.
+
+| Instance | GPU | Price/hr | Full exam: sheets/hr, cost/sheet | 1,000 exam sheets/day |
+|---|---|---|---|---|
+| g4dn.xlarge | T4 16 GB | $0.526 | ~15, ~$0.034 (₹3) | 3 instances, ~$38/day (₹3,333) |
+| g4dn.2xlarge (recommended T4) | T4 16 GB | $0.752 | ~15, ~$0.049 (₹4.3) | 3 instances, ~$54/day |
+
+Full requirements, other instance types, scaling plan and limitations: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
+
+## 9. Project structure
 
 ```
 app.py                     Gradio app: answer images + test context -> evaluation
@@ -252,15 +267,16 @@ src/
   annotate.py              annotated PNGs (✓ ✗ ?, notes, total box)
   schemas.py, config.py    Pydantic models, settings
 prompts/                   transcribe / grade_batch / grade / grade_no_key / overall / read_teacher_marks
-scripts/                   prepare_data.py, ingest.py, benchmark.py
+scripts/                   prepare_data.py, ingest.py, benchmark.py, estimate_cost.py (instances + cost/day)
+docs/DEPLOYMENT.md         hardware requirements, cloud instances, measured speed, cost estimates
 data/                      demo exam (questions, key, rubric notes, anonymised marks) + samples/ (2 scans,
                            biology photo + question paper)
-tests/                     105 pytest tests (MOCK mode)
+tests/                     109 pytest tests (MOCK mode)
 notebooks/kaggle_run.ipynb Kaggle: demo (cells 1-6 + 11) and benchmark
 PROGRESS_TRACKER.md        Kaggle runs and errors E1-E8
 ```
 
-## 9. Limitations
+## 10. Limitations
 
 - Qwen3-VL runs only on Kaggle (no local GPU); PaddleOCR and bge-small were also verified locally on CPU; the rest is
   covered by MOCK-mode tests.
@@ -273,7 +289,7 @@ PROGRESS_TRACKER.md        Kaggle runs and errors E1-E8
 - Speed (~150 s/sheet target) is limited by generating tokens on one T4; the 2-GPU mode is faster but less stable.
 - English prompts and OCR.
 
-## 10. Future work
+## 11. Future work
 
 - FastAPI backend with async jobs; Docker image; vLLM serving for faster generation.
 - Fine-tuning Qwen3-VL (LoRA) on more labelled sheets for transcription and grading calibration.
